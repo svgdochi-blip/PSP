@@ -19,6 +19,7 @@
 #include "ppsspp_config.h"
 
 #include <functional>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@
 #include "Core/Reporting.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Common/FxSettings.h"
+#include "UI/SettingsPage.h"
 #include "UI/AdhocServerScreen.h"
 #include "UI/GameInfoCache.h"
 #include "UI/GamepadEmu.h"
@@ -159,21 +161,28 @@ void GameSettingsScreen::CreateTabs() {
 	}
 
 	// Tab slider efek shader game (u_setting / u_setting2, definisi di glsl/fx_settings.txt).
-	// Dibuat sebagai tab sendiri supaya tidak perlu mengubah BuildGraphicsSettings.
-	std::function<void(SettingsPage *)> buildFx = [this](SettingsPage *page) {
+	// Tab sendiri supaya BuildGraphicsSettings tidak perlu diubah. Slider dibuat lewat Custom().
+	std::function<void(SettingsPage *)> buildFx = [](SettingsPage *page) {
 		FxSettings::Load();  // baca ulang definisi tiap tab dibuka, jadi edit file langsung terlihat
+		SettingsPageHost *host = page->Host();
+		page->Header(SettingText::Raw("Efek shader game"));
 		const std::vector<FxSettingDef> fxDefs = FxSettings::Defs();
-		page->Add(new ItemHeader("Efek shader game"));
 		for (size_t i = 0; i < fxDefs.size(); i++) {
-			const FxSettingDef &d = fxDefs[i];
-			auto *slider = page->Add(new PopupSliderChoiceFloat(FxSettings::ValuePtr((int)i), d.minV, d.maxV, d.def, d.name, d.step, screenManager()));
-			slider->OnChange.Add([](UI::EventParams &) {
-				FxSettings::NotifyChanged();
+			const FxSettingDef d = fxDefs[i];
+			// SettingText menyimpan const char*, jadi nama disimpan di pool yang alamatnya tetap.
+			static std::set<std::string> namePool;
+			const char *nameKey = namePool.insert(d.name).first->c_str();
+			page->Custom(SettingText::Raw(nameKey), [i, d, host](UI::ViewGroup *parent) -> UI::View * {
+				auto *slider = parent->Add(new UI::PopupSliderChoiceFloat(FxSettings::ValuePtr((int)i), d.minV, d.maxV, d.def, d.name, d.step, host->PageScreenManager(), std::string()));
+				slider->OnChange.Add([](UI::EventParams &) {
+					FxSettings::NotifyChanged();
+				});
+				return slider;
 			});
 		}
-		page->Add(new Choice("Reset efek shader ke default"))->OnClick.Add([this](UI::EventParams &) {
+		page->Choice(SettingText::Raw("Reset efek shader ke default")).OnClick([host](UI::EventParams &) {
 			FxSettings::ResetToDefaults();
-			RecreateViews();
+			host->RecreatePageViews();
 		});
 	};
 	AddSettingsTab("GameSettingsFx", T(I18NCat::MAINSETTINGS, "Shader Effects"), ImageID("I_SLIDERS"), I18NCat::GRAPHICS, buildFx, nullptr);

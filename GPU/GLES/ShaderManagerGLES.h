@@ -72,6 +72,28 @@ public:
 	int u_texLodBias;
 	int u_NaN;
 
+	// Waktu (detik) untuk efek animasi, diupdate otomatis (lihat UpdateUniforms).
+	int u_time = -1;
+	float lastTime_ = -1000.0f;
+
+	// Parameter efek (jarak near/far untuk blur dunia), dibaca dari glsl/fx_params.txt.
+	int u_near = -1;
+	int u_far = -1;
+	int fxParamsVersion_ = -1;
+
+	// Info draw untuk efek, diupdate tiap draw (lihat UpdateUniforms):
+	//   x = 1 kalau blend additive (dst factor = ONE), y = 1 kalau depth write nyala,
+	//   z/w = lebar/tinggi tekstur PSP asli (0 kalau tanpa tekstur)
+	int u_fxInfo = -1;
+	float lastFxInfo_[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+
+	// Slider efek dari menu Graphics (u_setting = slot 1-4, u_setting2 = slot 5-8), lihat GPU/Common/FxSettings.h.
+	int u_setting = -1;
+	int u_setting2 = -1;
+	bool fxSettingsPushed_ = false;
+	float fxSettingsLast_[8] = {};
+
+
 	int u_rasterOffset;
 	int u_minZmaxZ;
 

@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <cstring>
+#include <fstream>
 
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/Data/Text/I18n.h"
@@ -48,6 +50,7 @@
 #include "GPU/Common/TransformCommon.h"
 #include "GPU/GLES/ShaderManagerGLES.h"
 #include "GPU/GLES/DrawEngineGLES.h"
+#include "GPU/Common/FxSettings.h"
 
 using namespace Lin;
 
@@ -68,6 +71,44 @@ Shader::Shader(GLRenderManager *render, const char *code, const std::string &des
 
 Shader::~Shader() {
 	render_->DeleteShader(shader);
+}
+
+// ---- Parameter efek (u_near / u_far) ----
+// Dibaca dari <glsl>/fx_params.txt, isinya dua angka: "near far" (contoh: 60 300).
+// File dicek ulang tiap ~1 detik, jadi bisa diubah saat game jalan tanpa build ulang.
+// Kalau file tidak ada / tidak valid, dipakai nilai default di bawah.
+#if !defined(GLSL_REPLACE_DIR) && defined(__ANDROID__)
+#define GLSL_REPLACE_DIR "/storage/emulated/0/PSP/glsl"
+#endif
+
+struct FxParams {
+	float nearV = 60.0f;
+	float farV = 300.0f;
+	int version = 0;
+	double lastCheck = -1000.0;
+};
+static FxParams g_fxParams;
+
+static void RefreshFxParams() {
+	const double now = time_now_d();
+	if (now - g_fxParams.lastCheck < 1.0)
+		return;
+	g_fxParams.lastCheck = now;
+
+#ifdef GLSL_REPLACE_DIR
+	Path dir = Path(std::string(GLSL_REPLACE_DIR));
+#else
+	Path dir = g_Config.memStickDirectory / std::string("glsl");
+#endif
+	std::ifstream in((dir / std::string("fx_params.txt")).ToString());
+	float n = 0.0f, f = 0.0f;
+	if (in.is_open() && (in >> n >> f) && f > n && n >= 0.0f) {
+		if (n != g_fxParams.nearV || f != g_fxParams.farV) {
+			g_fxParams.nearV = n;
+			g_fxParams.farV = f;
+			g_fxParams.version++;
+		}
+	}
 }
 
 LinkedShader::LinkedShader(GLRenderManager *render, VShaderID VSID, Shader *vs, FShaderID FSID, Shader *fs, bool useHWTransform, bool preloading)
@@ -120,6 +161,12 @@ LinkedShader::LinkedShader(GLRenderManager *render, VShaderID VSID, Shader *vs, 
 	queries.push_back({ &u_blendFixB, "u_blendFixB" });
 	queries.push_back({ &u_fbotexSize, "u_fbotexSize" });
 	queries.push_back({ &u_NaN, "u_NaN" });
+	queries.push_back({ &u_time, "u_time" });
+	queries.push_back({ &u_near, "u_near" });
+	queries.push_back({ &u_far, "u_far" });
+	queries.push_back({ &u_fxInfo, "u_fxInfo" });
+	queries.push_back({ &u_setting, "u_setting" });
+	queries.push_back({ &u_setting2, "u_setting2" });
 
 	// Transform
 	queries.push_back({ &u_view, "u_view" });
@@ -294,6 +341,65 @@ void LinkedShader::use(const ShaderID &VSID) const {
 void LinkedShader::UpdateUniforms(const ShaderID &vsid, const ShaderLanguageDesc &shaderLanguage, bool pixelMapped) {
 	u64 dirty = dirtyUniforms & availableUniforms;
 	dirtyUniforms = 0;
+
+	// u_near / u_far: juga di luar mekanisme dirty. Diupdate hanya kalau nilainya berubah
+	// (version naik) atau program ini baru dipakai pertama kali.
+	if (u_near != -1 || u_far != -1) {
+		RefreshFxParams();
+		if (fxParamsVersion_ != g_fxParams.version) {
+			fxParamsVersion_ = g_fxParams.version;
+			if (u_near != -1)
+				render_->SetUniformF(&u_near, 1, &g_fxParams.nearV);
+			if (u_far != -1)
+				render_->SetUniformF(&u_far, 1, &g_fxParams.farV);
+		}
+	}
+
+	// u_setting / u_setting2: slider efek dari menu Graphics (GPU/Common/FxSettings.h).
+	// Nilai dibandingkan langsung tiap draw, dikirim hanya kalau berubah atau program baru dipakai.
+	if (u_setting != -1 || u_setting2 != -1) {
+		float v[FxSettings::kMax];
+		FxSettings::GetPacked(v);
+		if (!fxSettingsPushed_ || memcmp(v, fxSettingsLast_, sizeof(v)) != 0) {
+			fxSettingsPushed_ = true;
+			memcpy(fxSettingsLast_, v, sizeof(v));
+			if (u_setting != -1)
+				render_->SetUniformF(&u_setting, 4, v);
+			if (u_setting2 != -1)
+				render_->SetUniformF(&u_setting2, 4, v + 4);
+		}
+	}
+
+	// u_time: tidak lewat mekanisme dirty (nilainya berubah terus). Tiap program menyimpan
+	// nilai uniform-nya sendiri, jadi dicek per LinkedShader. Update dibatasi ~125x/detik.
+	if (u_time != -1) {
+		static const double timeStart = time_now_d();
+		const float t = (float)fmod(time_now_d() - timeStart, 4096.0);
+		if (t < lastTime_ || t - lastTime_ >= 0.008f) {
+			lastTime_ = t;
+			render_->SetUniformF(&u_time, 1, &t);
+		}
+	}
+
+	// u_fxInfo: info draw untuk membedakan efek (additive / depth write / ukuran tekstur).
+	// Blend berubah antar draw walau programnya sama, jadi dicek tiap draw (bukan lewat dirty),
+	// tapi hanya dikirim ke GPU kalau nilainya berubah.
+	if (u_fxInfo != -1) {
+		const bool additive = gstate.isAlphaBlendEnabled() &&
+			gstate.getBlendEq() == GE_BLENDMODE_MUL_AND_ADD &&
+			gstate.getBlendFuncB() == GE_DSTBLEND_FIXB &&
+			(gstate.getFixB() & 0xFFFFFF) == 0xFFFFFF;
+		const bool tex = gstate.isTextureMapEnabled();
+		float info[4];
+		info[0] = additive ? 1.0f : 0.0f;
+		info[1] = gstate.isDepthWriteEnabled() ? 1.0f : 0.0f;
+		info[2] = tex ? (float)gstate.getTextureWidth(0) : 0.0f;
+		info[3] = tex ? (float)gstate.getTextureHeight(0) : 0.0f;
+		if (memcmp(info, lastFxInfo_, sizeof(info)) != 0) {
+			memcpy(lastFxInfo_, info, sizeof(info));
+			render_->SetUniformF(&u_fxInfo, 4, info);
+		}
+	}
 
 	if (!dirty)
 		return;

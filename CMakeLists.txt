@@ -9,6 +9,18 @@ if(NOT ANDROID)
 	set(CMAKE_CXX_STANDARD_REQUIRED ON)
 endif()
 
+if (ANDROID)
+	add_compile_options(-O3 -flto)
+	add_link_options(-flto)
+endif()
+
+# ===== AKTIVASI SHADER DUMP & REPLACE =====
+# Aktif untuk semua build type
+add_compile_definitions(__FRAGMENT_GLSL_FILE__)
+add_compile_definitions(__VERTEXT_GLSL_FILE__)
+message("Shader Dump & Replace: ENABLED for all builds")
+# ================
+
 enable_language(ASM)
 
 add_compile_definitions(__STDC_CONSTANT_MACROS)

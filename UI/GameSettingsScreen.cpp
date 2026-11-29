@@ -40,6 +40,7 @@
 #include "Core/KeyMap.h"
 #include "Core/Reporting.h"
 #include "GPU/Common/PostShader.h"
+#include "GPU/Common/FxSettings.h"
 #include "UI/AdhocServerScreen.h"
 #include "UI/GameInfoCache.h"
 #include "UI/GamepadEmu.h"
@@ -156,6 +157,26 @@ void GameSettingsScreen::CreateTabs() {
 		}
 		AddSettingsTab(def.tag, T(I18NCat::MAINSETTINGS, def.title), def.icon ? ImageID(def.icon) : ImageID::invalid(), def.cat, build, def.helpTag);
 	}
+
+	// Tab slider efek shader game (u_setting / u_setting2, definisi di glsl/fx_settings.txt).
+	// Dibuat sebagai tab sendiri supaya tidak perlu mengubah BuildGraphicsSettings.
+	std::function<void(SettingsPage *)> buildFx = [this](SettingsPage *page) {
+		FxSettings::Load();  // baca ulang definisi tiap tab dibuka, jadi edit file langsung terlihat
+		const std::vector<FxSettingDef> fxDefs = FxSettings::Defs();
+		page->Add(new ItemHeader("Efek shader game"));
+		for (size_t i = 0; i < fxDefs.size(); i++) {
+			const FxSettingDef &d = fxDefs[i];
+			auto *slider = page->Add(new PopupSliderChoiceFloat(FxSettings::ValuePtr((int)i), d.minV, d.maxV, d.def, d.name, d.step, screenManager()));
+			slider->OnChange.Add([](UI::EventParams &) {
+				FxSettings::NotifyChanged();
+			});
+		}
+		page->Add(new Choice("Reset efek shader ke default"))->OnClick.Add([this](UI::EventParams &) {
+			FxSettings::ResetToDefaults();
+			RecreateViews();
+		});
+	};
+	AddSettingsTab("GameSettingsFx", T(I18NCat::MAINSETTINGS, "Shader Effects"), ImageID("I_SLIDERS"), I18NCat::GRAPHICS, buildFx, nullptr);
 }
 
 void GameSettingsScreen::dialogFinished(const Screen *dialog, DialogResult result) {

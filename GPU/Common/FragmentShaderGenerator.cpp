@@ -17,6 +17,13 @@
 
 #include <cstdio>
 #include <sstream>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include "Common/File/FileUtil.h"
+#include "Common/File/Path.h"
 
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
@@ -35,6 +42,99 @@
 #include "GPU/GPUState.h"
 
 #define WRITE(p, ...) p.F(__VA_ARGS__)
+
+#ifdef __FRAGMENT_GLSL_FILE__
+// ---- Shader dump & replace (OpenGL only) ----
+// File shader dibaca/ditulis di GLSL_REPLACE_DIR (Android: /storage/emulated/0/PSP/glsl/) atau <memstick>/glsl/fs001.glsl, fs002.glsl, dst (nomor urut).
+// Kalau file belum ada: hasil generator ditulis ke file (dump).
+// Kalau file ada: isinya menggantikan seluruh kode shader (replace).
+#if !defined(GLSL_REPLACE_DIR) && defined(__ANDROID__)
+// Folder dump & replace shader di Android.
+#define GLSL_REPLACE_DIR "/storage/emulated/0/PSP/glsl"
+#endif
+#ifndef GLSL_REPLACE_BUFFER_SIZE
+// Samakan dengan ukuran buffer kode shader di ShaderManagerGLES (versi lama: 16384).
+#define GLSL_REPLACE_BUFFER_SIZE 16384
+#endif
+
+// Nomor urut tetap untuk tiap shader. Peta hash -> nomor disimpan di <glsl>/fs_index.txt
+// (satu baris per shader: "<hash hex> <nomor>"), jadi nomornya sama di setiap sesi.
+// Jangan hapus fs_index.txt tanpa menghapus semua fs*.glsl, karena nomornya akan berubah.
+static int FsGlslIndex(uint64_t hash, const Path &dir) {
+	static std::mutex mtx;
+	static bool loaded = false;
+	static std::map<uint64_t, int> indexOf;
+	static int nextIndex = 1;
+	std::lock_guard<std::mutex> lock(mtx);
+	const std::string mapFile = (dir / std::string("fs_index.txt")).ToString();
+	if (!loaded) {
+		loaded = true;
+		std::ifstream in(mapFile);
+		unsigned long long h = 0;
+		int idx = 0;
+		while (in >> std::hex >> h >> std::dec >> idx) {
+			indexOf[(uint64_t)h] = idx;
+			if (idx >= nextIndex) {
+				nextIndex = idx + 1;
+			}
+		}
+	}
+	auto it = indexOf.find(hash);
+	if (it != indexOf.end()) {
+		return it->second;
+	}
+	const int idx = nextIndex++;
+	indexOf[hash] = idx;
+	File::CreateDir(dir);
+	std::ofstream out(mapFile, std::ios::app);
+	if (out.is_open()) {
+		out << std::hex << (unsigned long long)hash << std::dec << " " << idx << "\n";
+	}
+	return idx;
+}
+
+static void FsGlslReplace(const void *idData, size_t idSize, char *buffer) {
+	// FNV-1a 64-bit atas seluruh byte ID shader.
+	uint64_t hash = 1469598103934665603ULL;
+	const uint8_t *bytes = (const uint8_t *)idData;
+	for (size_t i = 0; i < idSize; i++) {
+		hash ^= bytes[i];
+		hash *= 1099511628211ULL;
+	}
+	char name[64];
+
+#ifdef GLSL_REPLACE_DIR
+	Path dir = Path(std::string(GLSL_REPLACE_DIR));
+#else
+	Path dir = g_Config.memStickDirectory / std::string("glsl");
+#endif
+	// Nama: fs001.glsl, fs002.glsl, ... (nomor urut tetap dari fs_index.txt).
+	snprintf(name, sizeof(name), "fs%03d.glsl", FsGlslIndex(hash, dir));
+	std::string file = (dir / std::string(name)).ToString();
+
+	std::ifstream in(file, std::ios::binary);
+	if (in.is_open()) {
+		in.seekg(0, std::ios::end);
+		std::streamoff size = in.tellg();
+		in.seekg(0, std::ios::beg);
+		if (size > 0 && size < (std::streamoff)GLSL_REPLACE_BUFFER_SIZE) {
+			std::string code((size_t)size, '\0');
+			in.read(&code[0], size);
+			if (in.gcount() == size) {
+				memcpy(buffer, code.data(), (size_t)size);
+				buffer[size] = '\0';
+			}
+		}
+		return;
+	}
+
+	File::CreateDir(dir);
+	std::ofstream out(file, std::ios::binary);
+	if (out.is_open()) {
+		out.write(buffer, (std::streamsize)strlen(buffer));
+	}
+}
+#endif
 
 static const SamplerDef samplersMono[3] = {
 	{ 0, "tex" },
@@ -453,6 +553,115 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 		if (fsMinmaxDiscard || fsDepthClamp) {
 			WRITE(p, "%s highp vec2 v_zw;\n", compat.varying_fs);
 		}
+
+		// Varying bebas v_1..v_4 (highp vec4), dikirim oleh VS. Default 0 dan tidak mengubah render.
+		// Isi dari vs_*.glsl, dipakai di fs_*.glsl, keduanya diedit manual.
+		WRITE(p, "%s highp vec4 v_1;\n", compat.varying_fs);
+		WRITE(p, "%s highp vec4 v_2;\n", compat.varying_fs);
+		WRITE(p, "%s highp vec4 v_3;\n", compat.varying_fs);
+		WRITE(p, "%s highp vec4 v_4;\n", compat.varying_fs);
+		if (compat.glslES30) {
+			// Harus identik dengan VS: flat in mediump int. Jangan pakai variabel `shading` di sini.
+			WRITE(p, "flat %s mediump int flag;\n", compat.varying_fs);
+		}
+
+		// Waktu dalam detik, diupdate tiap frame (harus highp float, sama dengan di VS).
+		WRITE(p, "uniform highp float u_time;\n");
+		// Batas jarak (view-space) untuk efek blur jauh, dari glsl/fx_params.txt (lihat ShaderManagerGLES).
+		WRITE(p, "uniform highp float u_near;\n");
+		WRITE(p, "uniform highp float u_far;\n");
+		// Pengaturan efek dari menu Graphics (glsl/fx_settings.txt): slot 1-4 = u_setting, 5-8 = u_setting2.
+		WRITE(p, "uniform highp vec4 u_setting;\n");
+		WRITE(p, "uniform highp vec4 u_setting2;\n");
+
+		if (compat.glslES30) {
+			// Normal VIEW-SPACE untuk efek (ikut kamera), selalu ter-normalisasi dan menghadap kamera.
+			//  - flag 1 (MODEL): pakai v_1.xyz dari VS, dinormalisasi ulang karena hasil interpolasi
+			//    tidak lagi panjang 1.
+			//  - flag 0/2 (DUNIA dll, tanpa normal vertex): normal permukaan dari turunan posisi
+			//    view-space (v_3). Arah dibalik kalau membelakangi kamera (kamera di titik asal).
+			// Turunan dihitung sebelum percabangan supaya valid (uniform control flow).
+			WRITE(p, "highp vec3 getFxNormal() {\n");
+			WRITE(p, "  highp vec3 nV = cross(dFdx(v_3.xyz), dFdy(v_3.xyz));\n");
+			WRITE(p, "  if (flag == 1) {\n");
+			WRITE(p, "    highp float l1 = dot(v_1.xyz, v_1.xyz);\n");
+			WRITE(p, "    return l1 > 0.0 ? v_1.xyz * inversesqrt(l1) : vec3(0.0, 0.0, 1.0);\n");
+			WRITE(p, "  }\n");
+			WRITE(p, "  if (dot(nV, v_3.xyz) > 0.0) nV = -nV;\n");
+			WRITE(p, "  highp float l2 = dot(nV, nV);\n");
+			WRITE(p, "  return l2 > 0.0 ? nV * inversesqrt(l2) : vec3(0.0, 0.0, 1.0);\n");
+			WRITE(p, "}\n");
+
+			// Kekuatan blur jarak jauh, 0..1. Hanya untuk dunia (flag 2); model, HUD, partikel = 0.
+			// 0 saat jarak <= u_near, 1 saat jarak >= u_far.
+			WRITE(p, "highp float getFarBlur() {\n");
+			WRITE(p, "  if (flag != 2) return 0.0;\n");
+			WRITE(p, "  return smoothstep(u_near, u_far, abs(v_3.z));\n");
+			WRITE(p, "}\n");
+
+			// ===== x : lighting bersama untuk MODEL (flag 1) dan DUNIA (flag 2) =====
+			// Arah cahaya + normal = world space. Posisi lampu titik = VIEW space (v_2 model tidak valid).
+			// Normal model dari v_4 (diisi VS), normal dunia dari turunan v_2.
+			// Turunan dihitung sebelum percabangan supaya valid (uniform control flow).
+			p.C(R"GLSL(
+// ===== x : LIGHTING BERSAMA UNTUK SEMUA DRAW 3D (flag != 0) =====
+// Semua pengaturan x ada di #define di bawah ini. Ubah manual di kode, atau kalau mau pakai slider,
+// ganti nilainya dengan uniform, mis.  #define X_SUN u_setting.z  (fx_settings.txt tidak perlu diubah).
+// Arah cahaya & normal = world space. Posisi lampu titik = view space (v_2 model tidak valid).
+// Efek khusus per flag (mis. flag 1) TIDAK ada di sini: taruh sendiri di main() sebelum baris x.
+
+// -- umum --
+#define X_AMOUNT       0.85                // kekuatan x: 0 = mati, 1 = penuh
+#define X_AMOUNT_FLAG1 X_AMOUNT            // override kekuatan untuk flag 1 (draw ber-normal)
+#define X_AMOUNT_FLAG2 X_AMOUNT            // override kekuatan untuk flag 2 (draw tanpa normal)
+#define X_UP_AXIS      1                   // sumbu "atas" dunia game: 0 = X, 1 = Y, 2 = Z
+
+// -- matahari + ambient langit/tanah --
+#define X_DIR    vec3(0.4, 0.8, 0.3)       // arah cahaya matahari (world space)
+#define X_COLOR  vec3(1.0, 0.95, 0.85)     // warna cahaya
+#define X_SUN    0.75                      // kekuatan matahari
+#define X_SKY    vec3(0.45, 0.48, 0.55)    // ambient atas
+#define X_GROUND vec3(0.20, 0.18, 0.16)    // ambient bawah
+
+// -- lampu titik (posisi view space; X_POINT 0 = mati) --
+#define X_POINT  0.35                      // kekuatan lampu titik
+#define X_POS    vec3(0.0, 250.0, -405.0)  // posisi lampu (VIEW space, di atas karakter)
+#define X_POINT_K 0.00001                  // makin besar = lampu makin sempit (sesuaikan skala game)
+#define X_FADE_NEAR 800.0                  // jarak kamera mulai memudarkan lampu titik
+#define X_FADE_FAR  2500.0                 // jarak kamera lampu titik hilang total
+
+// Normal world: dari v_4 kalau draw punya normal (v_4.w = 1, diisi VS), selain itu dari turunan posisi world.
+// Turunan dihitung sebelum percabangan supaya valid (uniform control flow).
+highp vec3 xUpVec() {
+  return vec3(float(X_UP_AXIS == 0), float(X_UP_AXIS == 1), float(X_UP_AXIS == 2));
+}
+
+highp vec3 xNormal() {
+  highp vec3 n  = cross(dFdx(v_2.xyz), dFdy(v_2.xyz));
+  highp vec3 nv = cross(dFdx(v_3.xyz), dFdy(v_3.xyz));
+  if (v_4.w > 0.5) {
+    highp float l = dot(v_4.xyz, v_4.xyz);
+    return l > 0.0 ? v_4.xyz * inversesqrt(l) : xUpVec();
+  }
+  if (dot(nv, v_3.xyz) > 0.0) n = -n;
+  highp float l2 = dot(n, n);
+  return l2 > 0.0 ? n * inversesqrt(l2) : xUpVec();
+}
+
+highp vec3 xLight(highp vec3 Nw, highp vec3 Pw) {
+  highp vec3 amb = mix(X_GROUND, X_SKY, dot(Nw, xUpVec()) * 0.5 + 0.5);
+  highp float d = max(dot(Nw, normalize(X_DIR)), 0.0);
+  highp float dist = length(X_POS - Pw);
+  highp float att = 1.0 / (1.0 + X_POINT_K * dist * dist);
+  att *= 1.0 - smoothstep(X_FADE_NEAR, X_FADE_FAR, length(v_3.xyz));
+  highp vec3 l = amb + X_COLOR * d * X_SUN + X_COLOR * att * X_POINT;
+  highp float amt = (flag == 1) ? X_AMOUNT_FLAG1 : ((flag == 2) ? X_AMOUNT_FLAG2 : X_AMOUNT);
+  return mix(vec3(1.0), l, clamp(amt, 0.0, 1.0));
+}
+
+)GLSL");
+		}
+
 
 		if (!enableFragmentTestCache) {
 			if (enableAlphaTest && !alphaTestAgainstZero) {
@@ -1009,6 +1218,11 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 			WRITE(p, "  vec4 v = %s%s;\n", color0Name, secondary);
 		}
 
+		// x: lighting bersama model & dunia, sebelum fog. flag 0 (through/UI/partikel) dilewati.
+		if (ShaderLanguageIsOpenGL(compat.shaderLanguage) && compat.glslES30) {
+			p.C("  if (flag != 0) v.rgb = clamp(v.rgb * xLight(xNormal(), v_3.xyz), 0.0, 1.0);\n");
+		}
+
 		if (enableFog) {
 			WRITE(p, "  float fogCoef = clamp(%s, 0.0, 1.0);\n", fogName);
 			WRITE(p, "  v.rgb = mix(u_fogcolor, v.rgb, fogCoef);\n");
@@ -1415,6 +1629,12 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 	}
 
 	WRITE(p, "}\n");
+
+#ifdef __FRAGMENT_GLSL_FILE__
+	if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
+		FsGlslReplace(&id, sizeof(id), buffer);
+	}
+#endif
 
 	return true;
 }

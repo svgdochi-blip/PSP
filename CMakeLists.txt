@@ -10,8 +10,7 @@ if(NOT ANDROID)
 endif()
 
 if (ANDROID)
-	add_compile_options(-O3 -flto)
-	add_link_options(-flto)
+	add_compile_options(-O3)
 endif()
 
 # ===== AKTIVASI SHADER DUMP & REPLACE =====

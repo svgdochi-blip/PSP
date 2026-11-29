@@ -486,6 +486,7 @@ void GPUCommonHW::UpdateCmdInfo() {
 
 void GPUCommonHW::SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) {
 	framebufferManager_->SetDisplayFramebuffer(framebuf, stride, format);
+	framebufferManager_->ResetDepthEffectFrame();
 	NotifyDisplay(framebuf, stride, format);
 }
 
@@ -951,6 +952,15 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	}
 
 	CheckDepthUsage(vfb);
+
+	// Depth-aware effect (DOF): run it when the HUD starts, so the HUD is drawn on top, unblurred.
+	// Before the stencil rebuild / mask copy below, so those see the post-effect framebuffer.
+	if (framebufferManager_->ShouldApplyDepthEffect(vfb, gstate.isModeThrough(), gstate.isModeClear())) {
+		drawEngineCommon_->FlushQueuedDepth();
+		drawEngineCommon_->Flush();
+		framebufferManager_->ApplyDepthEffect(vfb);
+	}
+
 	framebufferManager_->RebuildStencilIfPending(vfb);
 	framebufferManager_->CheckMaskCopy(vfb);
 

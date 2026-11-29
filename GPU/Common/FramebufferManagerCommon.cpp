@@ -16,6 +16,8 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <set>
+#include <string>
 #include <sstream>
 #include <cmath>
 
@@ -25,6 +27,7 @@
 #include "Common/Data/Convert/ColorConv.h"
 #include "Common/LogReporting.h"
 #include "Common/System/Display.h"
+#include "Common/System/OSD.h"
 #include "Common/VR/PPSSPPVR.h"
 #include "Common/CommonTypes.h"
 #include "Common/StringUtils.h"
@@ -3289,6 +3292,13 @@ void FramebufferManagerCommon::NotifyConfigChanged() {
 }
 
 void FramebufferManagerCommon::DestroyAllFBOs() {
+	if (dofTemp_) {
+		dofTemp_->Release();
+		dofTemp_ = nullptr;
+	}
+	dofDoneThisFrame_ = false;
+	dofVfb_ = nullptr;
+	dof3DDraws_ = 0;
 	DiscardFramebufferCopy();
 	currentRenderVfb_ = nullptr;
 	// Or a new framebuffer at the same address would skip its depth shift.
@@ -4346,4 +4356,98 @@ static void ApplyKillzoneFramebufferSplit(FramebufferHeuristicParams *params, in
 		gstate_c.SetCurRTOffset(0, 0);
 		*drawing_width = 480;
 	}
+}
+
+// Number of 3D (non-through) draws on a framebuffer before a through-mode draw is taken to be the start of the HUD.
+static constexpr int kDepthEffectMinSceneDraws = 1;
+
+// Show each DOF error only once, so the OSD doesn't spam every frame.
+static void DofShowErrorOnce(const char *msg) {
+	static std::set<std::string> shown;
+	if (shown.insert(msg).second) {
+		g_OSD.Show(OSDType::MESSAGE_ERROR, msg, 4.0f);
+	}
+}
+
+bool FramebufferManagerCommon::ShouldApplyDepthEffect(VirtualFramebuffer *vfb, bool isThrough, bool isClear) {
+	if (!vfb || !vfb->fbo || dofDoneThisFrame_ || isClear || !presentation_->HasDepthShader())
+		return false;
+	if (!isThrough) {
+		if (dofVfb_ != vfb) {
+			dofVfb_ = vfb;
+			dof3DDraws_ = 0;
+		}
+		dof3DDraws_++;
+		return false;
+	}
+	if (vfb != dofVfb_) {
+		dofDbgMismatch_++;
+		return false;
+	}
+	dofDbgThrough_++;
+	return dof3DDraws_ >= kDepthEffectMinSceneDraws && vfb->width >= 256;
+}
+
+void FramebufferManagerCommon::ApplyDepthEffect(VirtualFramebuffer *vfb) {
+	dofDoneThisFrame_ = true;
+	if (!vfb || !vfb->fbo || GetFramebufferLayers() > 1) {
+		DofShowErrorOnce("DOF: dilewati (stereo/vfb tidak valid)");
+		return;
+	}
+	// Sampling a multisampled depth buffer isn't supported here, and neither is a vfb without depth.
+	if (vfb->fbo->MultiSampleLevel() > 0 || !vfb->fbo->HasDepthStencil()) {
+		DofShowErrorOnce("DOF: dilewati (MSAA / tanpa depth)");
+		return;
+	}
+
+	if (!draw_->GetDeviceCaps().textureDepthSupported) {
+		DofShowErrorOnce("DOF: GPU tidak bisa membaca depth sebagai tekstur");
+		return;
+	}
+
+	const int w = vfb->renderWidth;
+	const int h = vfb->renderHeight;
+	if (dofTemp_) {
+		int tw, th;
+		draw_->GetFramebufferDimensions(dofTemp_, &tw, &th);
+		if (tw != w || th != h) {
+			dofTemp_->Release();
+			dofTemp_ = nullptr;
+		}
+	}
+	if (!dofTemp_) {
+		dofTemp_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "dof_temp" });
+		if (!dofTemp_) {
+			DofShowErrorOnce("DOF: gagal membuat FBO sementara (color+depth)");
+			return;
+		}
+	}
+
+	// The effect samples color and depth from a copy, since vfb->fbo is the render target.
+	const Draw::DeviceCaps &caps = draw_->GetDeviceCaps();
+
+	if (caps.framebufferCopySupported) {
+		draw_->CopyFramebufferImage(vfb->fbo, 0, 0, 0, 0, dofTemp_, 0, 0, 0, 0, w, h, 1, Draw::Aspect::COLOR_BIT, "DepthEffectCopyColor");
+	} else if (caps.framebufferBlitSupported) {
+		draw_->BlitFramebuffer(vfb->fbo, 0, 0, w, h, dofTemp_, 0, 0, w, h, Draw::Aspect::COLOR_BIT, Draw::FB_BLIT_NEAREST, "DepthEffectBlitColor");
+	} else {
+		DofShowErrorOnce("DOF: GPU tidak mendukung salin/blit warna");
+		return;
+	}
+
+	// Depth: same device-caps logic as the rest of the depth copies.
+	CopyDepthRect(vfb->fbo, 0, 0, dofTemp_, 0, 0, w, h, vfb->renderScaleFactor, "DepthEffectCopyDepth");
+	presentation_->RunDepthShader(dofTemp_, vfb->fbo);
+
+	RebindFramebuffer("DepthEffect");
+	gstate_c.Dirty(DIRTY_ALL_RENDER_STATE);
+	dofDbgApplied_++;
+}
+
+void FramebufferManagerCommon::ResetDepthEffectFrame() {
+	dofDoneThisFrame_ = false;
+	dofVfb_ = nullptr;
+	dof3DDraws_ = 0;
+	dofDbgThrough_ = 0;
+	dofDbgMismatch_ = 0;
 }

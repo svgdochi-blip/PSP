@@ -364,6 +364,13 @@ public:
 	void SetDepthFrameBuffer(bool isClearingDepth);
 
 	void RebindFramebuffer(const char *tag);
+
+	// Depth-aware post effect (DOF) that must not touch the HUD. Call ShouldApplyDepthEffect for every
+	// non-skipped prim; when it returns true, flush queued draws, then call ApplyDepthEffect.
+	// ResetDepthEffectFrame must be called once per emulated frame (on flip).
+	bool ShouldApplyDepthEffect(VirtualFramebuffer *vfb, bool isThrough, bool isClear);
+	void ApplyDepthEffect(VirtualFramebuffer *vfb);
+	void ResetDepthEffectFrame();
 	std::vector<const VirtualFramebuffer *> GetFramebufferList() const;
 
 	void PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config, bool reallyDirty);
@@ -787,6 +794,17 @@ protected:
 	Draw2DPipeline *draw2DPipeline565ToDepthDeswizzle_ = nullptr;
 
 	Draw2D draw2D_;
+
+	// Depth effect state.
+	Draw::Framebuffer *dofTemp_ = nullptr;
+	VirtualFramebuffer *dofVfb_ = nullptr;  // Only compared, never dereferenced.
+	int dof3DDraws_ = 0;
+	bool dofDoneThisFrame_ = false;
+	// Debug counters (no OSD readout).
+	int dofDbgThrough_ = 0;
+	int dofDbgMismatch_ = 0;
+	int dofDbgApplied_ = 0;
+	int dofDbgFlips_ = 0;
 	// The fragment shaders are "owned" by the pipelines since they're 1:1.
 
 	// Depth readback helper state

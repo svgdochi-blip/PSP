@@ -9,11 +9,14 @@
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/System/OSD.h"
+#include "Common/TimeUtil.h"
 #include "Common/File/FileUtil.h"
 #include "Core/CoreTiming.h"
 #include "Core/CoreParameter.h"
 #include "Core/CwCheat.h"
 #include "Core/Config.h"
+#include "Core/EmuLinkServer.h"
+#include "Core/MemScan.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/ELF/ParamSFO.h"
@@ -251,6 +254,12 @@ static int GetRefreshMs() {
 	if (!cheatsEnabled) {
 		refresh = 1000;
 	}
+	// Freeze / patch dari layar Cari Memori ditulis ulang kira-kira tiap frame, supaya nilai yang
+	// ditimpa game sendiri (mis. rasio layar) tidak sempat terlihat. Engine CWCheat tetap
+	// dijalankan sesuai interval pengguna (lihat hleCheat).
+	if (MemScanNeedsApply()) {
+		refresh = std::min(refresh, 16);
+	}
 	return refresh;
 }
 
@@ -264,9 +273,16 @@ void __CheatInit() {
 
 	// Only check once a second for cheats to be enabled.
 	CoreTiming::ScheduleEvent(msToCycles(GetRefreshMs()), CheatEvent, 0);
+
+	// Server EmuLink (loopback) selalu aktif selama game berjalan.
+	EmuLinkServer::Instance().Start();
 }
 
 void __CheatShutdown() {
+	// Dipanggil dari __KernelShutdown, sebelum memori dibongkar: hentikan thread yang menyentuh
+	// memori PSP dan buang state layar Cari Memori milik game ini.
+	EmuLinkServer::Instance().Stop();
+	MemScanShutdown();
 	__CheatStop();
 }
 
@@ -313,6 +329,8 @@ void hleCheat(u64 userdata, int cyclesLate) {
 	// Check periodically for cheats.
 	CoreTiming::ScheduleEvent(msToCycles(GetRefreshMs()), CheatEvent, 0);
 
+	MemFreezer::Apply();  // freeze/patch dari layar Cari Memori; harus sebelum return di bawah
+
 	if (!cheatEngine || !cheatsEnabled) {
 		return;
 	}
@@ -320,6 +338,16 @@ void hleCheat(u64 userdata, int cyclesLate) {
 	if (g_Config.bReloadCheats) {  // Checks if the "reload cheats" button has been pressed.
 		cheatEngine->ParseCheats();
 		g_Config.bReloadCheats = false;
+	}
+
+	// Saat freeze aktif event berjalan lebih sering; jaga agar engine CWCheat tetap pada interval pengguna.
+	if (MemScanNeedsApply()) {
+		static double lastRun = 0.0;
+		const double now = time_now_d();
+		if (now - lastRun < g_Config.iCwCheatRefreshIntervalMs * 0.001 - 0.002) {
+			return;
+		}
+		lastRun = now;
 	}
 	cheatEngine->Run();
 }

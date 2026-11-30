@@ -294,6 +294,10 @@ add_library(Core STATIC
 	CoreTiming.h
 	CwCheat.cpp
 	CwCheat.h
+	EmuLinkServer.cpp
+	EmuLinkServer.h
+	MemScan.cpp
+	MemScan.h
 	FrameTiming.cpp
 	FrameTiming.h
 	HDRemaster.cpp

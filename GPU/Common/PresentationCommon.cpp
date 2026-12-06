@@ -39,6 +39,8 @@
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
 #include "Core/HW/Display.h"
+#include "Common/File/FileUtil.h"
+#include "Common/Render/ManagedTexture.h"
 #include "GPU/Common/Overlay.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Common/PresentationCommon.h"
@@ -680,6 +682,8 @@ void PresentationCommon::DestroyDeviceObjects() {
 	DoRelease(overlayVdata_);
 	DoRelease(overlayTexture_);
 	overlayGeneration_ = 0xFFFFFFFF;
+	DoRelease(bgTexture_);
+	bgTextureTried_ = false;
 	DoRelease(samplerNearest_);
 	DoRelease(samplerLinear_);
 	DoRelease(vdata_);
@@ -1148,6 +1152,94 @@ void PresentationCommon::DrawOverlay(const OverlayLayout &layout, const OutputPa
 	draw_->Draw(4, 0);
 }
 
+// Loads the custom UI background once. Returns false if there is none (or it failed to load).
+bool PresentationCommon::PrepareBackgroundTexture() {
+	if (bgTexture_)
+		return true;
+	if (bgTextureTried_)
+		return false;
+	bgTextureTried_ = true;
+
+	const Path bgPng = GetSysDirectory(DIRECTORY_SYSTEM) / "background.png";
+	const Path bgJpg = GetSysDirectory(DIRECTORY_SYSTEM) / "background.jpg";
+	if (!File::Exists(bgPng) && !File::Exists(bgJpg))
+		return false;
+	const Path &bgFile = File::Exists(bgPng) ? bgPng : bgJpg;
+
+	bgTexture_ = CreateTextureFromFile(draw_, bgFile.c_str(), ImageFileType::DETECT, true);
+	if (bgTexture_ && (bgTexture_->Width() <= 0 || bgTexture_->Height() <= 0)) {
+		DoRelease(bgTexture_);
+	}
+	return bgTexture_ != nullptr;
+}
+
+// Draws the background image over the whole output, cropped to fill (aspect preserved), before the game.
+// Returns true if something was drawn.
+bool PresentationCommon::DrawLetterboxBackground(const DisplayLayoutConfig &config, const OutputParams &output) {
+	if (IsVREnabled() || UseCardboard(config) || output.pixelWidth <= 0 || output.pixelHeight <= 0)
+		return false;
+
+	// Nothing to fill if the game already covers the entire output.
+	if (!(outputFlags_ & OutputFlags::PILLARBOX) &&
+		rc_.x <= 0.5f && rc_.y <= 0.5f &&
+		rc_.x + rc_.w >= (float)output.pixelWidth - 0.5f &&
+		rc_.y + rc_.h >= (float)output.pixelHeight - 0.5f) {
+		return false;
+	}
+
+	if (!PrepareBackgroundTexture())
+		return false;
+
+	const float imgAspect = (float)bgTexture_->Width() / (float)bgTexture_->Height();
+	const float scrAspect = (float)output.pixelWidth / (float)output.pixelHeight;
+	float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+	if (imgAspect > scrAspect) {
+		// Image is wider than the screen, crop the sides.
+		const float w = scrAspect / imgAspect;
+		u0 = (1.0f - w) * 0.5f;
+		u1 = u0 + w;
+	} else {
+		// Image is taller than the screen, crop top and bottom.
+		const float h = imgAspect / scrAspect;
+		v0 = (1.0f - h) * 0.5f;
+		v1 = v0 + h;
+	}
+
+	const float x0 = 0.0f, y0 = 0.0f;
+	const float x1 = (float)output.pixelWidth, y1 = (float)output.pixelHeight;
+	Vertex verts[4] = {
+		{ x0, y0, 0, u0, v0, 0xFFFFFFFF }, // TL
+		{ x1, y0, 0, u1, v0, 0xFFFFFFFF }, // TR
+		{ x0, y1, 0, u0, v1, 0xFFFFFFFF }, // BL
+		{ x1, y1, 0, u1, v1, 0xFFFFFFFF }, // BR
+	};
+	// Same transform as DrawOverlay and the game quad.
+	const bool flipped = draw_->GetDeviceCaps().coordConvention == CoordConvention::OpenGL;
+	const float invDestW = 2.0f / output.pixelWidth;
+	const float invDestH = 2.0f / output.pixelHeight;
+	for (auto &v : verts) {
+		v.x = v.x * invDestW - 1.0f;
+		v.y = v.y * invDestH - 1.0f;
+		if (flipped)
+			v.y = -v.y;
+	}
+	draw_->UpdateBuffer(overlayVdata_, (const uint8_t *)verts, 0, sizeof(verts), Draw::UPDATE_DISCARD);
+
+	draw_->BindPipeline(texColor_);
+	Draw::VsTexColUB ub{};
+	memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(float) * 16);
+	draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+	draw_->BindTexture(0, bgTexture_);
+	draw_->BindSamplerStates(0, 1, &samplerLinear_);
+	draw_->BindVertexBuffer(overlayVdata_, 0);
+
+	Draw::Viewport viewport{ 0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight, 0.0f, 1.0f };
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
+	draw_->Draw(4, 0);
+	return true;
+}
+
 #ifdef __LIBRETRO__
 void PresentationCommon::CopyToLibretroVR() {
 	if (!srcFramebuffer_ && !srcTexture_) {
@@ -1259,10 +1351,17 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 		drawOverlay = GetOverlayLayout(config, frame.x, frame.y, frame.w, frame.h, &overlay) && PrepareOverlayTexture(overlay);
 	}
 
+	// Fill the area around the game with the custom background, unless a Background overlay does that already.
+	const bool drewBackground = !(outputFlags_ & OutputFlags::NATIVE_SIZE) &&
+		!(drawOverlay && overlay.layer == OverlayLayer::Background) &&
+		DrawLetterboxBackground(config, output);
+
 	if (!srcFramebuffer_ && !srcTexture_) {
 		// Bound blank. Keep the overlay up though, so it doesn't flicker during loading and such.
 		if (drawOverlay) {
 			DrawOverlay(overlay, output);
+		}
+		if (drawOverlay || drewBackground) {
 			draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
 		}
 		presentedThisFrame_ = true;

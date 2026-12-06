@@ -215,6 +215,10 @@ protected:
 	bool PrepareOverlayTexture(const OverlayLayout &layout);
 	void DrawOverlay(const OverlayLayout &layout, const OutputParams &output);
 
+	// Custom background (system/background.png|jpg) shown in the letterbox/pillarbox area.
+	bool PrepareBackgroundTexture();
+	bool DrawLetterboxBackground(const DisplayLayoutConfig &config, const OutputParams &output);
+
 	bool UseCardboard(const DisplayLayoutConfig &config) const;
 	void GetCardboardSettings(const DisplayLayoutConfig &config, const OutputParams &output, CardboardSettings *cardboardSettings) const;
 	void CalculatePostShaderUniforms(int bufferWidth, int bufferHeight, int targetWidth, int targetHeight, const ShaderInfo *shaderInfo, PostShaderUniforms *uniforms) const;
@@ -233,6 +237,10 @@ protected:
 	Draw::Buffer *overlayVdata_ = nullptr;
 	Draw::Texture *overlayTexture_ = nullptr;
 	uint32_t overlayGeneration_ = 0xFFFFFFFF;
+
+	// Custom background image for the area around the game. Loaded lazily, once per device.
+	Draw::Texture *bgTexture_ = nullptr;
+	bool bgTextureTried_ = false;
 
 	std::vector<Draw::Pipeline *> postShaderPipelines_;
 	std::vector<Draw::Framebuffer *> postShaderFramebuffers_;

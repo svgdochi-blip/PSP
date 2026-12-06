@@ -50,6 +50,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <random>
 #include <memory>
 #include <cstring>
@@ -107,6 +108,36 @@ static ChannelDiag g_diag;
 // Which random replace file was chosen when, written into the _channels.txt summary.
 static std::string g_replaceLog;
 
+// ---- Track fingerprint ----
+// Each PSP audio channel gets an id for whatever it is playing: a hash of the first few thousand
+// non-silent raw frames after a silence, taken before channel volume. The same track starting the
+// same way gives the same id, so dumps and replace files can be matched by name.
+struct ChannelFingerprint {
+	u64 hash = 0xcbf29ce484222325ULL;
+	u32 frames = 0;        // Non-silent frames hashed so far.
+	u32 blocks = 0;        // Audible blocks since this track started.
+	u32 lastAudible = 0;   // g_audioBlockNo of the last audible block.
+	u32 generation = 0;    // Goes up every time a new track starts on the channel.
+	u32 id = 0;            // The hash, once done.
+	bool done = false;
+	bool seen = false;
+};
+static std::vector<ChannelFingerprint> g_fp;
+static u32 g_audioBlockNo = 0;
+static const u32 kFingerprintFrames = 4096;     // About 0.1 seconds of sound.
+static const u32 kFingerprintMaxBlocks = 2756;  // Give up waiting for more after about 4 seconds.
+static const int kReplaceHoldBlocks = 344;      // About 0.5 seconds of audio.
+
+// Per-track WAV dump state for the PSP channels (g_Config.bDumpAudioPerChannel).
+struct TrackDump {
+	std::vector<s16> pending;  // Blocks of a track whose id is not known yet.
+	u32 generation = 0;
+	bool collecting = false;
+	u32 silentRun = 0;
+};
+static std::vector<TrackDump> g_trackDump;
+static std::string g_hashBase;  // <audio dir>/<DiscID>
+
 static void DiagReset(const Path &wavFile) {
 	std::string s = wavFile.ToString();
 	if (s.size() > 4 && s.compare(s.size() - 4, 4, ".wav") == 0)
@@ -118,6 +149,12 @@ static void DiagReset(const Path &wavFile) {
 	g_diag.writerFailed.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 	g_diag.totalBlocks = 0;
 	g_replaceLog.clear();
+	g_hashBase = (GetSysDirectory(DIRECTORY_AUDIO) / g_paramSFO.GetDiscID()).ToString();
+	g_trackDump.assign(PSP_AUDIO_CHANNEL_MAX, TrackDump());
+	for (size_t i = 0; i < g_trackDump.size() && i < g_fp.size(); i++) {
+		// A track already running when recording starts is skipped; it would be a partial file.
+		g_trackDump[i].generation = g_fp[i].generation;
+	}
 	g_diag.activeBlocks.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 	g_diag.peak.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 }
@@ -181,6 +218,71 @@ static void DiagWriteSource(int source, const s16 *samples, bool audible) {
 	w->AddStereoSamples(samples, hwBlockSize);
 }
 
+// Appends one block of a PSP channel to a WAV named after the track's id:
+// <audio dir>/<DiscID>_chN_<id>.wav. The first blocks of a track are held back until the id is known.
+// An existing file is not overwritten, so delete it to record that track again.
+static void DiagWriteTrack(int source, const s16 *samples, bool audible) {
+	if (source < 0 || source >= (int)g_trackDump.size() || source >= (int)g_fp.size())
+		return;
+	TrackDump &t = g_trackDump[source];
+	const ChannelFingerprint &f = g_fp[source];
+	std::unique_ptr<WaveFileWriter> &w = g_diag.writers[source];
+	if (f.generation != t.generation) {
+		// A new track started on this channel: finish the previous file and start collecting.
+		w.reset();
+		t.pending.clear();
+		t.generation = f.generation;
+		t.collecting = true;
+		t.silentRun = 0;
+	}
+	if (audible)
+		t.silentRun = 0;
+	else
+		t.silentRun++;
+
+	if (t.collecting) {
+		if (t.silentRun > (u32)kReplaceHoldBlocks) {
+			// The track ended before an id could be made.
+			t.collecting = false;
+			t.pending.clear();
+			return;
+		}
+		t.pending.insert(t.pending.end(), samples, samples + hwBlockSize * 2);
+		if (!f.done)
+			return;
+		t.collecting = false;
+		Path p(g_hashBase + DiagFileSuffix(source) + StringFromFormat("_%08x", f.id) + ".wav");
+		if (File::Exists(p)) {
+			NOTICE_LOG(Log::sceAudio, "Track dump exists, not overwriting: %s", p.c_str());
+			t.pending.clear();
+			return;
+		}
+		File::CreateEmptyFile(p);
+		w.reset(new WaveFileWriter());
+		if (!w->Start(p, 44100)) {
+			w.reset();
+			ERROR_LOG(Log::sceAudio, "Failed to start track audio dump: %s", p.c_str());
+			t.pending.clear();
+			return;
+		}
+		w->SetSkipSilence(false);
+		NOTICE_LOG(Log::sceAudio, "Recording track dump: %s", p.c_str());
+		for (size_t off = 0; off + hwBlockSize * 2 <= t.pending.size(); off += hwBlockSize * 2)
+			w->AddStereoSamples(t.pending.data() + off, hwBlockSize);
+		t.pending.clear();
+		return;
+	}
+
+	if (!w)
+		return;
+	if (t.silentRun > (u32)kReplaceHoldBlocks) {
+		// Long silence: the track is over, close the file.
+		w.reset();
+		return;
+	}
+	w->AddStereoSamples(samples, hwBlockSize);
+}
+
 // before = copy of mixBuffer taken just before the source was mixed.
 static void DiagAccumulate(int source, const s32 *before) {
 	if (source < 0 || source >= (int)g_diag.activeBlocks.size())
@@ -200,8 +302,12 @@ static void DiagAccumulate(int source, const s32 *before) {
 		if (pk > g_diag.peak[source])
 			g_diag.peak[source] = pk;
 	}
-	if (g_Config.bDumpAudioPerChannel)
-		DiagWriteSource(source, delta, pk > 0);
+	if (g_Config.bDumpAudioPerChannel) {
+		if (source < PSP_AUDIO_CHANNEL_MAX)
+			DiagWriteTrack(source, delta, pk > 0);
+		else
+			DiagWriteSource(source, delta, pk > 0);
+	}
 }
 
 static void DiagBlockDone() {
@@ -228,10 +334,16 @@ struct SourceReplace {
 	bool active = false;
 	bool replaceGame = false;
 	int hold = 0;
+	// ids[i] != 0 means track i is named by the hash of the sound it replaces; 0 = numbered file.
+	std::vector<u32> ids;
+	std::vector<char> modes;      // 1 = replaces the original, 0 = mixed on top.
+	std::map<u32, int> hashIndex; // id -> track index (or -1 if there is no such file).
+	bool waiting = false;         // A track started and its id is not known yet.
 };
 static std::vector<SourceReplace> g_replaceSrc;
+static std::string g_replaceId;   // DiscID the per-source replace files belong to.
+static Path g_replaceDir;
 static bool g_replaceSrcAny = false;
-static const int kReplaceHoldBlocks = 344;  // About 0.5 seconds of audio.
 
 static std::string ReplaceSourceSuffix(int i) {
 	if (i < PSP_AUDIO_CHANNEL_MAX)
@@ -343,6 +455,7 @@ void __AudioReplaceStop() {
 	g_replace = ReplaceAudio();
 	g_replaceSrc.clear();
 	g_replaceSrcAny = false;
+	g_fp.clear();
 }
 
 // replaceGame = true silences the game's own audio, false mixes on top of it.
@@ -393,7 +506,7 @@ static void LoadReplaceForGame() {
 	}
 }
 
-static bool LoadSourceReplaceFile(int source, const Path &filename, bool replaceGame) {
+static bool LoadSourceReplaceFile(int source, const Path &filename, bool replaceGame, u32 id = 0) {
 	std::string data;
 	if (!File::ReadBinaryFileToString(filename, &data) || data.empty()) {
 		ERROR_LOG(Log::sceAudio, "Replace audio: could not read %s", filename.c_str());
@@ -417,9 +530,11 @@ static bool LoadSourceReplaceFile(int source, const Path &filename, bool replace
 	SourceReplace &r = g_replaceSrc[source];
 	r.tracks.push_back(std::move(decoded));
 	r.names.push_back(filename.ToString());
-	r.pos = 0;
-	r.replaceGame = replaceGame;
-	r.hold = 0;
+	r.ids.push_back(id);
+	r.modes.push_back(replaceGame ? 1 : 0);
+	if (id == 0) {
+		r.replaceGame = replaceGame;
+	}
 	r.active = true;
 	g_replaceSrcAny = true;
 	NOTICE_LOG(Log::sceAudio, "Replace audio loaded for source %d: %s (%s)", source, filename.c_str(), replaceGame ? "replace" : "mix");
@@ -454,28 +569,69 @@ static void LoadSourceReplacesForGame() {
 				break;
 		}
 	}
+	// Files named by track id (<DiscID>_chN_<id>.wav) are looked up when a track starts, since the
+	// ids are not known until then. That is possible whenever the replace folder exists.
+	g_replaceId = id;
+	g_replaceDir = dir;
+	if (File::Exists(dir)) {
+		for (int source = 0; source < PSP_AUDIO_CHANNEL_MAX && source < (int)g_replaceSrc.size(); source++)
+			g_replaceSrc[source].active = true;
+		g_replaceSrcAny = true;
+	}
 }
 
-// Chooses which replace file plays next. Never the same one twice in a row if there is a choice.
+static void LogSourceTrack(int source, const SourceReplace &r, int n) {
+	const std::string file = Path(r.names[n]).GetFilename();
+	NOTICE_LOG(Log::sceAudio, "Replace audio source %d: playing %s", source, file.c_str());
+	if (m_logAudio) {
+		const double sec = (double)g_diag.totalBlocks * hwBlockSize / 44100.0;
+		g_replaceLog += StringFromFormat("%7.1f  %s: %s\n", sec, ReplaceSourceSuffix(source).c_str() + 1, file.c_str());
+	}
+}
+
+// Chooses among the numbered files (the ones without an id in their name). Never the same one
+// twice in a row if there is a choice. Leaves cur = -1 if there are none.
 static void PickSourceTrack(int source, SourceReplace &r) {
-	const int count = (int)r.tracks.size();
-	if (count <= 0)
+	std::vector<int> cand;
+	for (int i = 0; i < (int)r.tracks.size(); i++) {
+		if (r.ids[i] == 0)
+			cand.push_back(i);
+	}
+	if (cand.empty()) {
+		r.cur = -1;
 		return;
+	}
 	static std::mt19937 rng((std::random_device())());
-	const bool first = r.cur < 0;
-	int n = (int)(rng() % count);
-	if (count > 1 && n == r.cur)
-		n = (n + 1 + (int)(rng() % (count - 1))) % count;
+	int n;
+	do {
+		n = cand[rng() % cand.size()];
+	} while (cand.size() > 1 && n == r.cur);
 	r.cur = n;
 	r.pos = 0;
-	if (count > 1 || first) {
-		const std::string file = Path(r.names[n]).GetFilename();
-		NOTICE_LOG(Log::sceAudio, "Replace audio source %d: playing %s", source, file.c_str());
-		if (m_logAudio) {
-			const double sec = (double)g_diag.totalBlocks * hwBlockSize / 44100.0;
-			g_replaceLog += StringFromFormat("%7.1f  %s: %s\n", sec, ReplaceSourceSuffix(source).c_str() + 1, file.c_str());
+	LogSourceTrack(source, r, n);
+}
+
+// Finds (and loads, the first time) the replace file named after this track id:
+// <DiscID>_chN_<id> to replace the channel, <DiscID>_chN_mix_<id> to mix on top of it.
+static int FindHashedTrack(int source, SourceReplace &r, u32 id) {
+	auto it = r.hashIndex.find(id);
+	if (it != r.hashIndex.end())
+		return it->second;
+	int found = -1;
+	static const char *const exts[] = { ".wav", ".mp3" };
+	const std::string idStr = StringFromFormat("_%08x", id);
+	for (int mix = 0; mix < 2 && found < 0; mix++) {
+		const std::string stem = g_replaceId + ReplaceSourceSuffix(source) + (mix ? "_mix" : "") + idStr;
+		for (const char *ext : exts) {
+			Path p = g_replaceDir / (stem + ext);
+			if (File::Exists(p) && LoadSourceReplaceFile(source, p, mix == 0, id)) {
+				found = (int)r.tracks.size() - 1;
+				break;
+			}
 		}
 	}
+	r.hashIndex[id] = found;
+	return found;
 }
 
 // Called right after a source was mixed. before = mixBuffer as it was before that source.
@@ -497,21 +653,50 @@ static void ApplySourceReplace(int source, const s32 *before) {
 		r.hold = kReplaceHoldBlocks;
 	else if (r.hold > 0)
 		r.hold--;
-	// The source started sounding again after being silent: choose a (possibly new) file.
-	if (audible && !wasPlaying)
-		PickSourceTrack(source, r);
-	if (r.replaceGame) {
+	// The source started sounding again after being silent: a new track.
+	if (audible && !wasPlaying) {
+		r.cur = -1;
+		r.pos = 0;
+		if (source < PSP_AUDIO_CHANNEL_MAX) {
+			// PSP channels are told apart by the track id, which takes about 0.1 seconds to make.
+			r.waiting = true;
+		} else {
+			r.waiting = false;
+			PickSourceTrack(source, r);
+		}
+	}
+	if (r.waiting && source < (int)g_fp.size() && g_fp[source].done) {
+		r.waiting = false;
+		const int match = FindHashedTrack(source, r, g_fp[source].id);
+		if (match >= 0) {
+			r.cur = match;
+			r.pos = 0;
+			LogSourceTrack(source, r, match);
+		} else {
+			PickSourceTrack(source, r);
+		}
+	}
+	const bool haveTrack = r.cur >= 0 && r.cur < (int)r.tracks.size();
+	const bool replaceMode = haveTrack ? r.modes[r.cur] != 0 : (r.waiting && r.replaceGame);
+	if (replaceMode) {
 		// Take the original source's contribution back out of the mix.
 		memcpy(mixBuffer, before, hwBlockSize * 2 * sizeof(s32));
 	}
-	if (r.hold <= 0 || r.cur < 0 || r.tracks.empty())
+	if (r.hold <= 0 || !haveTrack)
 		return;
 	const std::vector<s16> *t = &r.tracks[r.cur];
 	for (int s = 0; s < hwBlockSize; s++) {
 		if (r.pos + 1 >= t->size()) {
-			// End of this file: loop, switching to another file if there are several.
-			PickSourceTrack(source, r);
-			t = &r.tracks[r.cur];
+			if (r.ids[r.cur] != 0) {
+				// A file picked by track id loops itself.
+				r.pos = 0;
+			} else {
+				// A numbered file: loop, switching to another file if there are several.
+				PickSourceTrack(source, r);
+				if (r.cur < 0)
+					break;
+				t = &r.tracks[r.cur];
+			}
 		}
 		mixBuffer[s * 2] += (*t)[r.pos];
 		mixBuffer[s * 2 + 1] += (*t)[r.pos + 1];
@@ -1052,6 +1237,64 @@ void __AudioSetSRCFrequency(int freq) {
 }
 
 // Mixes one block from a mixer channel, reading straight out of the game's buffer.
+// Feeds the raw samples a channel is about to mix (before channel volume) into its track fingerprint.
+static void AudioFingerprintFeed(const AudioChannel &chan, const s16_le *src, u32 played, u32 count, bool mono) {
+	const int idx = (int)chan.index;
+	if (idx < 0 || idx >= PSP_AUDIO_CHANNEL_MAX)
+		return;
+	if ((int)g_fp.size() != PSP_AUDIO_CHANNEL_MAX)
+		g_fp.assign(PSP_AUDIO_CHANNEL_MAX, ChannelFingerprint());
+	ChannelFingerprint &f = g_fp[idx];
+
+	s16 l[hwBlockSize], rr[hwBlockSize];
+	bool audible = false;
+	for (u32 s = 0; s < count; s++) {
+		if (played + s < chan.prefetch.count) {
+			l[s] = chan.prefetch.samples[(played + s) * 2];
+			rr[s] = chan.prefetch.samples[(played + s) * 2 + 1];
+		} else if (mono) {
+			l[s] = rr[s] = src[s];
+		} else {
+			l[s] = src[s * 2];
+			rr[s] = src[s * 2 + 1];
+		}
+		if (l[s] != 0 || rr[s] != 0)
+			audible = true;
+	}
+	if (!audible)
+		return;
+
+	const bool newTrack = !f.seen || (u32)(g_audioBlockNo - f.lastAudible) > (u32)kReplaceHoldBlocks;
+	f.lastAudible = g_audioBlockNo;
+	if (newTrack) {
+		const u32 gen = f.generation + 1;
+		f = ChannelFingerprint();
+		f.generation = gen;
+		f.seen = true;
+		f.lastAudible = g_audioBlockNo;
+	}
+	if (f.done)
+		return;
+	f.blocks++;
+	for (u32 s = 0; s < count && f.frames < kFingerprintFrames; s++) {
+		if (l[s] == 0 && rr[s] == 0)
+			continue;
+		const u16 a = (u16)l[s], b = (u16)rr[s];
+		const u8 bytes[4] = { (u8)(a & 0xFF), (u8)(a >> 8), (u8)(b & 0xFF), (u8)(b >> 8) };
+		for (u8 by : bytes) {
+			f.hash ^= by;
+			f.hash *= 0x100000001b3ULL;
+		}
+		f.frames++;
+	}
+	if (f.frames >= kFingerprintFrames || f.blocks >= kFingerprintMaxBlocks) {
+		f.id = (u32)(f.hash ^ (f.hash >> 32));
+		if (f.id == 0)
+			f.id = 1;
+		f.done = true;
+	}
+}
+
 static bool __AudioMixChannel(AudioChannel &chan) {
 	if (chan.sampleAddress == 0) {
 		// Idle, or holding the remaining count from a null-pointer output.
@@ -1076,6 +1319,8 @@ static bool __AudioMixChannel(AudioChannel &chan) {
 		// The start of the buffer was read when it became current.
 		u32 s = 0;
 		const u32 played = (chan.sampleAddress - chan.bufferAddress) / stride;
+		if (g_replaceSrcAny || m_logAudio)
+			AudioFingerprintFeed(chan, src, played, count, mono);
 		for (; s < count && played + s < chan.prefetch.count; s++) {
 			mixBuffer[s * 2] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2], leftVol);
 			mixBuffer[s * 2 + 1] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2 + 1], rightVol);
@@ -1178,6 +1423,7 @@ void __AudioUpdate(bool resetRecording) {
 	audioMixing = true;
 	mixerDMABusy = __AudioAnyChannelPlaying();
 	bool woke = false;
+	g_audioBlockNo++;
 	const bool diag = m_logAudio;
 	const bool srcReplace = g_replaceSrcAny;
 	const bool snap = diag || srcReplace;

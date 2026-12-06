@@ -50,6 +50,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -96,6 +97,10 @@ struct ChannelDiag {
 	std::vector<u32> activeBlocks;
 	std::vector<s32> peak;
 	std::string file;
+	// Per-source WAV dump (g_Config.bDumpAudioPerChannel). Same indexing as activeBlocks.
+	std::string base;
+	std::vector<std::unique_ptr<WaveFileWriter>> writers;
+	std::vector<char> writerFailed;
 };
 static ChannelDiag g_diag;
 
@@ -104,6 +109,10 @@ static void DiagReset(const Path &wavFile) {
 	if (s.size() > 4 && s.compare(s.size() - 4, 4, ".wav") == 0)
 		s.resize(s.size() - 4);
 	g_diag.file = s + "_channels.txt";
+	g_diag.base = s;
+	g_diag.writers.clear();
+	g_diag.writers.resize(PSP_AUDIO_CHANNEL_MAX + 2);
+	g_diag.writerFailed.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 	g_diag.totalBlocks = 0;
 	g_diag.activeBlocks.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 	g_diag.peak.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
@@ -134,13 +143,47 @@ static void DiagWrite() {
 	File::WriteStringToFile(true, text, Path(g_diag.file));
 }
 
+static std::string DiagFileSuffix(size_t i) {
+	if (i < PSP_AUDIO_CHANNEL_MAX)
+		return StringFromFormat("_ch%d", (int)i);
+	if (i == PSP_AUDIO_CHANNEL_MAX)
+		return "_src";
+	return "_me";
+}
+
+// Appends one block of a source to its own WAV. The file is opened on the first audible block and
+// padded with silence for the blocks before it, so all files line up with the mixed dump.
+static void DiagWriteSource(int source, const s16 *samples, bool audible) {
+	std::unique_ptr<WaveFileWriter> &w = g_diag.writers[source];
+	if (!w) {
+		if (!audible || g_diag.writerFailed[source])
+			return;
+		Path p(g_diag.base + DiagFileSuffix(source) + ".wav");
+		File::CreateEmptyFile(p);
+		w.reset(new WaveFileWriter());
+		if (!w->Start(p, 44100)) {
+			w.reset();
+			g_diag.writerFailed[source] = 1;
+			ERROR_LOG(Log::sceAudio, "Failed to start per-channel audio dump: %s", p.c_str());
+			return;
+		}
+		w->SetSkipSilence(false);
+		static const s16 silence[hwBlockSize * 2] = {};
+		for (u32 b = 0; b < g_diag.totalBlocks; b++)
+			w->AddStereoSamples(silence, hwBlockSize);
+	}
+	w->AddStereoSamples(samples, hwBlockSize);
+}
+
 // before = copy of mixBuffer taken just before the source was mixed.
 static void DiagAccumulate(int source, const s32 *before) {
 	if (source < 0 || source >= (int)g_diag.activeBlocks.size())
 		return;
+	s16 delta[hwBlockSize * 2];
 	s32 pk = 0;
 	for (int i = 0; i < hwBlockSize * 2; i++) {
 		s32 d = mixBuffer[i] - before[i];
+		delta[i] = clamp_s16(d);
 		if (d < 0)
 			d = -d;
 		if (d > pk)
@@ -151,6 +194,8 @@ static void DiagAccumulate(int source, const s32 *before) {
 		if (pk > g_diag.peak[source])
 			g_diag.peak[source] = pk;
 	}
+	if (g_Config.bDumpAudioPerChannel)
+		DiagWriteSource(source, delta, pk > 0);
 }
 
 static void DiagBlockDone() {
@@ -1082,6 +1127,7 @@ void __StartLogAudio(const Path& filename) {
 void __StopLogAudio() {
 	if (m_logAudio)	{
 		DiagWrite();
+		g_diag.writers.clear();  // Closes and finalizes every per-channel WAV.
 		m_logAudio = false;
 		g_wave_writer.Stop();
 		NOTICE_LOG(Log::sceAudio, "Stopping Audio logging");

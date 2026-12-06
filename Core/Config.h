@@ -206,6 +206,7 @@ public:
 	bool bDumpFrames;
 	bool bDumpVideoOutput;
 	bool bDumpAudio;
+	bool bDumpAudioPerChannel;  // Also record each audio source (PSP channel, SRC, ME) to its own WAV.
 	bool bSaveLoadResetsAVdumping;
 	bool bShowSaveLoadIndicator;
 	bool bEnableLogging;

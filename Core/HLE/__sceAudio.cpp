@@ -50,6 +50,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <random>
 #include <memory>
 #include <cstring>
 #include <string>
@@ -103,6 +104,8 @@ struct ChannelDiag {
 	std::vector<char> writerFailed;
 };
 static ChannelDiag g_diag;
+// Which random replace file was chosen when, written into the _channels.txt summary.
+static std::string g_replaceLog;
 
 static void DiagReset(const Path &wavFile) {
 	std::string s = wavFile.ToString();
@@ -114,6 +117,7 @@ static void DiagReset(const Path &wavFile) {
 	g_diag.writers.resize(PSP_AUDIO_CHANNEL_MAX + 2);
 	g_diag.writerFailed.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 	g_diag.totalBlocks = 0;
+	g_replaceLog.clear();
 	g_diag.activeBlocks.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 	g_diag.peak.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
 }
@@ -140,6 +144,8 @@ static void DiagWrite() {
 		text += StringFromFormat("%-5s aktif %5.1f%%   puncak %.1f dB\n", name.c_str(), pct, db);
 	}
 	text += StringFromFormat("Sumber aktif: %d (hanya 1 berarti game sudah mencampur sendiri)\n", used);
+	if (!g_replaceLog.empty())
+		text += "\nReplace acak (detik rekaman):\n" + g_replaceLog;
 	File::WriteStringToFile(true, text, Path(g_diag.file));
 }
 
@@ -203,6 +209,36 @@ static void DiagBlockDone() {
 	// About every 5 seconds of audio, so the file is useful even if the app is killed.
 	if (g_diag.totalBlocks % 3445 == 0)
 		DiagWrite();
+}
+
+// ---- Per-source replace audio ----
+// Same idea as the whole-mix replace below, but applied to a single source: a PSP audio channel
+// (0..PSP_AUDIO_CHANNEL_MAX-1), SRC or ME. Files in <audio dir>/replace/:
+// <DiscID>_ch4.wav/.mp3, <DiscID>_ch4_1.wav ... _ch4_32 : replace channel 4's sound only.
+//   With several files, one is picked at random each time the channel starts sounding again
+//   and each time a file ends.
+// <DiscID>_ch4_mix.wav/.mp3 (and _mix_1 ...)             : mixed on top of channel 4's sound.
+// Also _src and _me. Numbers match the _channels.txt summary.
+// The replacement only plays (looping) while the original source is audible, plus a short hold.
+struct SourceReplace {
+	std::vector<std::vector<s16>> tracks;  // Candidate files; one is picked at random.
+	std::vector<std::string> names;
+	int cur = -1;
+	size_t pos = 0;
+	bool active = false;
+	bool replaceGame = false;
+	int hold = 0;
+};
+static std::vector<SourceReplace> g_replaceSrc;
+static bool g_replaceSrcAny = false;
+static const int kReplaceHoldBlocks = 344;  // About 0.5 seconds of audio.
+
+static std::string ReplaceSourceSuffix(int i) {
+	if (i < PSP_AUDIO_CHANNEL_MAX)
+		return StringFromFormat("_ch%d", i);
+	if (i == PSP_AUDIO_CHANNEL_MAX)
+		return "_src";
+	return "_me";
 }
 
 // ---- Replace audio ----
@@ -305,6 +341,8 @@ static bool DecodeMp3Replace(const std::string &data, std::vector<s16> &out) {
 
 void __AudioReplaceStop() {
 	g_replace = ReplaceAudio();
+	g_replaceSrc.clear();
+	g_replaceSrcAny = false;
 }
 
 // replaceGame = true silences the game's own audio, false mixes on top of it.
@@ -352,6 +390,132 @@ static void LoadReplaceForGame() {
 			if (File::Exists(p) && __AudioReplaceLoad(p, mix == 0))
 				return;
 		}
+	}
+}
+
+static bool LoadSourceReplaceFile(int source, const Path &filename, bool replaceGame) {
+	std::string data;
+	if (!File::ReadBinaryFileToString(filename, &data) || data.empty()) {
+		ERROR_LOG(Log::sceAudio, "Replace audio: could not read %s", filename.c_str());
+		return false;
+	}
+	std::string ext = filename.GetFileExtension();
+	for (char &c : ext)
+		c = (char)tolower((unsigned char)c);
+
+	std::vector<s16> decoded;
+	bool ok = false;
+	if (ext == ".wav") {
+		ok = DecodeWavReplace(data, decoded);
+	} else if (ext == ".mp3") {
+		ok = DecodeMp3Replace(data, decoded);
+	}
+	if (!ok) {
+		ERROR_LOG(Log::sceAudio, "Replace audio: failed to decode %s (need 16-bit PCM WAV or MP3)", filename.c_str());
+		return false;
+	}
+	SourceReplace &r = g_replaceSrc[source];
+	r.tracks.push_back(std::move(decoded));
+	r.names.push_back(filename.ToString());
+	r.pos = 0;
+	r.replaceGame = replaceGame;
+	r.hold = 0;
+	r.active = true;
+	g_replaceSrcAny = true;
+	NOTICE_LOG(Log::sceAudio, "Replace audio loaded for source %d: %s (%s)", source, filename.c_str(), replaceGame ? "replace" : "mix");
+	return true;
+}
+
+// Looks for <DiscID>_chN / _src / _me files. Done lazily together with the whole-mix replace.
+static void LoadSourceReplacesForGame() {
+	g_replaceSrc.assign(PSP_AUDIO_CHANNEL_MAX + 2, SourceReplace());
+	g_replaceSrcAny = false;
+	std::string id = g_paramSFO.GetDiscID();
+	if (id.empty())
+		return;
+	Path dir = GetSysDirectory(DIRECTORY_AUDIO) / "replace";
+	static const char *const exts[] = { ".wav", ".mp3" };
+	for (int source = 0; source < (int)g_replaceSrc.size(); source++) {
+		const std::string suffix = ReplaceSourceSuffix(source);
+		for (int mix = 0; mix < 2; mix++) {
+			const std::string stem = id + suffix + (mix ? "_mix" : "");
+			int loaded = 0;
+			// stem.wav, then stem_1.wav ... stem_32.wav (and the same as .mp3).
+			for (int n = 0; n <= 32; n++) {
+				const std::string name = n == 0 ? stem : stem + "_" + std::to_string(n);
+				for (const char *ext : exts) {
+					Path p = dir / (name + ext);
+					if (File::Exists(p) && LoadSourceReplaceFile(source, p, mix == 0))
+						loaded++;
+				}
+			}
+			// Replace files win over _mix files for the same source.
+			if (loaded > 0)
+				break;
+		}
+	}
+}
+
+// Chooses which replace file plays next. Never the same one twice in a row if there is a choice.
+static void PickSourceTrack(int source, SourceReplace &r) {
+	const int count = (int)r.tracks.size();
+	if (count <= 0)
+		return;
+	static std::mt19937 rng((std::random_device())());
+	const bool first = r.cur < 0;
+	int n = (int)(rng() % count);
+	if (count > 1 && n == r.cur)
+		n = (n + 1 + (int)(rng() % (count - 1))) % count;
+	r.cur = n;
+	r.pos = 0;
+	if (count > 1 || first) {
+		const std::string file = Path(r.names[n]).GetFilename();
+		NOTICE_LOG(Log::sceAudio, "Replace audio source %d: playing %s", source, file.c_str());
+		if (m_logAudio) {
+			const double sec = (double)g_diag.totalBlocks * hwBlockSize / 44100.0;
+			g_replaceLog += StringFromFormat("%7.1f  %s: %s\n", sec, ReplaceSourceSuffix(source).c_str() + 1, file.c_str());
+		}
+	}
+}
+
+// Called right after a source was mixed. before = mixBuffer as it was before that source.
+static void ApplySourceReplace(int source, const s32 *before) {
+	if (source < 0 || source >= (int)g_replaceSrc.size())
+		return;
+	SourceReplace &r = g_replaceSrc[source];
+	if (!r.active)
+		return;
+	bool audible = false;
+	for (int i = 0; i < hwBlockSize * 2; i++) {
+		if (mixBuffer[i] != before[i]) {
+			audible = true;
+			break;
+		}
+	}
+	const bool wasPlaying = r.hold > 0;
+	if (audible)
+		r.hold = kReplaceHoldBlocks;
+	else if (r.hold > 0)
+		r.hold--;
+	// The source started sounding again after being silent: choose a (possibly new) file.
+	if (audible && !wasPlaying)
+		PickSourceTrack(source, r);
+	if (r.replaceGame) {
+		// Take the original source's contribution back out of the mix.
+		memcpy(mixBuffer, before, hwBlockSize * 2 * sizeof(s32));
+	}
+	if (r.hold <= 0 || r.cur < 0 || r.tracks.empty())
+		return;
+	const std::vector<s16> *t = &r.tracks[r.cur];
+	for (int s = 0; s < hwBlockSize; s++) {
+		if (r.pos + 1 >= t->size()) {
+			// End of this file: loop, switching to another file if there are several.
+			PickSourceTrack(source, r);
+			t = &r.tracks[r.cur];
+		}
+		mixBuffer[s * 2] += (*t)[r.pos];
+		mixBuffer[s * 2 + 1] += (*t)[r.pos + 1];
+		r.pos += 2;
 	}
 }
 
@@ -1015,30 +1179,38 @@ void __AudioUpdate(bool resetRecording) {
 	mixerDMABusy = __AudioAnyChannelPlaying();
 	bool woke = false;
 	const bool diag = m_logAudio;
+	const bool srcReplace = g_replaceSrcAny;
+	const bool snap = diag || srcReplace;
 	s32 diagBefore[hwBlockSize * 2];
 	int diagSource = 0;
 	for (AudioChannel &chan : g_audioChans) {
-		if (diag)
+		if (snap)
 			memcpy(diagBefore, mixBuffer, sizeof(diagBefore));
 		// Deliberately not gated on `reserved`: sceAudioChRelease only clears the
 		// reservation, and a buffer already in flight keeps playing out.
 		woke |= __AudioMixChannel(chan);
 		if (diag)
 			DiagAccumulate(diagSource, diagBefore);
+		if (srcReplace)
+			ApplySourceReplace(diagSource, diagBefore);
 		diagSource++;
 	}
-	if (diag)
+	if (snap)
 		memcpy(diagBefore, mixBuffer, sizeof(diagBefore));
 	woke |= __AudioMixSRC(g_audioSRC);
 	if (diag)
 		DiagAccumulate(PSP_AUDIO_CHANNEL_MAX, diagBefore);
+	if (srcReplace)
+		ApplySourceReplace(PSP_AUDIO_CHANNEL_MAX, diagBefore);
 	// What the ME played through the audio block (the PS1 emulator's sound).
 	if (MeCore::g_meState) {
-		if (diag)
+		if (snap)
 			memcpy(diagBefore, mixBuffer, sizeof(diagBefore));
 		MeMMIO::AudioMix(mixBuffer, hwBlockSize);
 		if (diag)
 			DiagAccumulate(PSP_AUDIO_CHANNEL_MAX + 1, diagBefore);
+		if (srcReplace)
+			ApplySourceReplace(PSP_AUDIO_CHANNEL_MAX + 1, diagBefore);
 	}
 	if (diag)
 		DiagBlockDone();
@@ -1047,6 +1219,7 @@ void __AudioUpdate(bool resetRecording) {
 	if (!g_replaceChecked) {
 		g_replaceChecked = true;
 		LoadReplaceForGame();
+		LoadSourceReplacesForGame();
 	}
 	if (g_replace.active) {
 		MixReplaceAudio();

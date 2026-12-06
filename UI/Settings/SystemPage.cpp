@@ -354,5 +354,10 @@ void BuildSystemSettings(SettingsPage *page, SystemPageState *state) {
 	page->Setting(&g_Config.bDumpVideoOutput);
 	page->Setting(&g_Config.bDumpAudio);
 	page->Setting(&g_Config.bSaveLoadResetsAVdumping);
+#elif PPSSPP_PLATFORM(ANDROID)
+	// Only audio recording works on Android, AVIDump (video) is not built there.
+	page->Header("Recording");
+	page->Setting(&g_Config.bDumpAudio);
+	page->Setting(&g_Config.bSaveLoadResetsAVdumping);
 #endif
 }

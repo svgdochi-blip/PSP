@@ -83,10 +83,8 @@ static int audioHostIntervalCycles;
 
 static s32 *mixBuffer;
 static s16 *clampedMixBuffer;
-#ifndef MOBILE_DEVICE
 WaveFileWriter g_wave_writer;
 static bool m_logAudio;
-#endif
 
 // ---- Replace audio ----
 // A user-supplied WAV/MP3 that is looped into the mix. Stored as 44.1kHz stereo s16.
@@ -409,11 +407,9 @@ void __AudioShutdown() {
 	}
 	g_audioSRC.clear();
 
-#ifndef MOBILE_DEVICE
 	if (g_Config.bDumpAudio) {
 		__StopLogAudio();
 	}
-#endif
 }
 
 // The audio driver never copies a buffer on the way in. It stores the pointer, and its mixer
@@ -930,7 +926,6 @@ void __AudioUpdate(bool resetRecording) {
 
 		System_AudioPushSamples(mixBuffer, hwBlockSize, multiplier);
 
-#ifndef MOBILE_DEVICE
 		if (g_Config.bSaveLoadResetsAVdumping && resetRecording) {
 			__StopLogAudio();
 			std::string discID = g_paramSFO.GetDiscID();
@@ -963,7 +958,6 @@ void __AudioUpdate(bool resetRecording) {
 				__StopLogAudio();
 			}
 		}
-#endif
 	}
 
 	// Only once the block is out. Rescheduling runs any due events, and when this tick was late
@@ -974,7 +968,6 @@ void __AudioUpdate(bool resetRecording) {
 	}
 }
 
-#ifndef MOBILE_DEVICE
 void __StartLogAudio(const Path& filename) {
 	if (!m_logAudio) {
 		if (!g_wave_writer.Start(filename, 44100)) {
@@ -1002,7 +995,6 @@ void __StopLogAudio() {
 		WARN_LOG(Log::sceAudio, "Audio logging has already been stopped");
 	}
 }
-#endif
 
 void WAVDump::Reset() {
 	__AudioUpdate(true);

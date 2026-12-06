@@ -104,10 +104,14 @@ if(NOT MOBILE_DEVICE)
 	list(APPEND CoreExtra
 		AVIDump.cpp
 		AVIDump.h
-		WaveFile.cpp
-		WaveFile.h
 	)
 endif()
+
+# Needed on mobile too, for audio recording and replace audio.
+list(APPEND CoreExtra
+	WaveFile.cpp
+	WaveFile.h
+)
 
 if((MACOSX OR IOS) AND NOT LIBRETRO)
 	list(APPEND CoreExtra

@@ -48,6 +48,7 @@
 #include "Core/Util/AudioFormat.h"
 
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -85,6 +86,79 @@ static s32 *mixBuffer;
 static s16 *clampedMixBuffer;
 WaveFileWriter g_wave_writer;
 static bool m_logAudio;
+
+// ---- Channel diagnostics ----
+// While recording, counts per audio source how many mixed blocks it was audible in and its peak.
+// Sources: 0..PSP_AUDIO_CHANNEL_MAX-1 = PSP audio channels, then SRC, then ME.
+// Written to <dump name>_channels.txt next to the dump WAV. Does not touch the mix itself.
+struct ChannelDiag {
+	u32 totalBlocks = 0;
+	std::vector<u32> activeBlocks;
+	std::vector<s32> peak;
+	std::string file;
+};
+static ChannelDiag g_diag;
+
+static void DiagReset(const Path &wavFile) {
+	std::string s = wavFile.ToString();
+	if (s.size() > 4 && s.compare(s.size() - 4, 4, ".wav") == 0)
+		s.resize(s.size() - 4);
+	g_diag.file = s + "_channels.txt";
+	g_diag.totalBlocks = 0;
+	g_diag.activeBlocks.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
+	g_diag.peak.assign(PSP_AUDIO_CHANNEL_MAX + 2, 0);
+}
+
+static void DiagWrite() {
+	if (g_diag.file.empty() || g_diag.totalBlocks == 0)
+		return;
+	const double seconds = (double)g_diag.totalBlocks * hwBlockSize / 44100.0;
+	std::string text = StringFromFormat("Durasi: %.0f detik (%u blok)\n", seconds, g_diag.totalBlocks);
+	int used = 0;
+	for (size_t i = 0; i < g_diag.activeBlocks.size(); i++) {
+		if (g_diag.activeBlocks[i] == 0)
+			continue;
+		used++;
+		std::string name;
+		if (i < PSP_AUDIO_CHANNEL_MAX)
+			name = StringFromFormat("ch%d", (int)i);
+		else if (i == PSP_AUDIO_CHANNEL_MAX)
+			name = "SRC";
+		else
+			name = "ME";
+		const double pct = 100.0 * g_diag.activeBlocks[i] / g_diag.totalBlocks;
+		const double db = 20.0 * log10(std::max(g_diag.peak[i], 1) / 32768.0);
+		text += StringFromFormat("%-5s aktif %5.1f%%   puncak %.1f dB\n", name.c_str(), pct, db);
+	}
+	text += StringFromFormat("Sumber aktif: %d (hanya 1 berarti game sudah mencampur sendiri)\n", used);
+	File::WriteStringToFile(true, text, Path(g_diag.file));
+}
+
+// before = copy of mixBuffer taken just before the source was mixed.
+static void DiagAccumulate(int source, const s32 *before) {
+	if (source < 0 || source >= (int)g_diag.activeBlocks.size())
+		return;
+	s32 pk = 0;
+	for (int i = 0; i < hwBlockSize * 2; i++) {
+		s32 d = mixBuffer[i] - before[i];
+		if (d < 0)
+			d = -d;
+		if (d > pk)
+			pk = d;
+	}
+	if (pk > 0) {
+		g_diag.activeBlocks[source]++;
+		if (pk > g_diag.peak[source])
+			g_diag.peak[source] = pk;
+	}
+}
+
+static void DiagBlockDone() {
+	g_diag.totalBlocks++;
+	// About every 5 seconds of audio, so the file is useful even if the app is killed.
+	if (g_diag.totalBlocks % 3445 == 0)
+		DiagWrite();
+}
 
 // ---- Replace audio ----
 // A user-supplied WAV/MP3 that is looped into the mix. Stored as 44.1kHz stereo s16.
@@ -895,16 +969,34 @@ void __AudioUpdate(bool resetRecording) {
 	audioMixing = true;
 	mixerDMABusy = __AudioAnyChannelPlaying();
 	bool woke = false;
+	const bool diag = m_logAudio;
+	s32 diagBefore[hwBlockSize * 2];
+	int diagSource = 0;
 	for (AudioChannel &chan : g_audioChans) {
+		if (diag)
+			memcpy(diagBefore, mixBuffer, sizeof(diagBefore));
 		// Deliberately not gated on `reserved`: sceAudioChRelease only clears the
 		// reservation, and a buffer already in flight keeps playing out.
 		woke |= __AudioMixChannel(chan);
+		if (diag)
+			DiagAccumulate(diagSource, diagBefore);
+		diagSource++;
 	}
+	if (diag)
+		memcpy(diagBefore, mixBuffer, sizeof(diagBefore));
 	woke |= __AudioMixSRC(g_audioSRC);
+	if (diag)
+		DiagAccumulate(PSP_AUDIO_CHANNEL_MAX, diagBefore);
 	// What the ME played through the audio block (the PS1 emulator's sound).
 	if (MeCore::g_meState) {
+		if (diag)
+			memcpy(diagBefore, mixBuffer, sizeof(diagBefore));
 		MeMMIO::AudioMix(mixBuffer, hwBlockSize);
+		if (diag)
+			DiagAccumulate(PSP_AUDIO_CHANNEL_MAX + 1, diagBefore);
 	}
+	if (diag)
+		DiagBlockDone();
 	audioMixing = false;
 
 	if (!g_replaceChecked) {
@@ -979,6 +1071,7 @@ void __StartLogAudio(const Path& filename) {
 			return;
 		}
 		m_logAudio = true;
+		DiagReset(filename);
 		g_wave_writer.SetSkipSilence(false);
 		NOTICE_LOG(Log::sceAudio, "Starting Audio logging");
 	} else {
@@ -988,6 +1081,7 @@ void __StartLogAudio(const Path& filename) {
 
 void __StopLogAudio() {
 	if (m_logAudio)	{
+		DiagWrite();
 		m_logAudio = false;
 		g_wave_writer.Stop();
 		NOTICE_LOG(Log::sceAudio, "Stopping Audio logging");

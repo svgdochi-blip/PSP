@@ -68,6 +68,12 @@ void __AudioWakeThreads(AudioSRCChannel &chan, int result);
 
 void __AudioCPUMHzChange();
 
+// Replace audio: loads a 16-bit PCM WAV or an MP3 and loops it into the mix. replaceGame = true
+// silences the game's own audio, false mixes on top. Also loaded automatically from
+// SYSTEM/AUDIO/replace/<DiscID>.wav|mp3 (replace) or <DiscID>_mix.wav|mp3 (mix).
+bool __AudioReplaceLoad(const Path &filename, bool replaceGame);
+void __AudioReplaceStop();
+
 // AUDIO Dumping stuff
 void __StartLogAudio(const Path &filename);
 void __StopLogAudio();

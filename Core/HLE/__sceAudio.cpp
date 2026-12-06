@@ -47,6 +47,22 @@
 #include "Core/MIPS/MeCore.h"
 #include "Core/Util/AudioFormat.h"
 
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+// MP3 decoding for replace audio is optional: it is only compiled in if minimp3 is in the tree.
+// If MINIMP3_IMPLEMENTATION is already defined in another file, remove the define below.
+#if defined(__has_include)
+#if __has_include("ext/minimp3/minimp3_ex.h")
+#define MINIMP3_IMPLEMENTATION
+#include "ext/minimp3/minimp3_ex.h"
+#define REPLACE_AUDIO_HAS_MP3 1
+#endif
+#endif
+
 // Should be used to lock anything related to the outAudioQueue.
 // atomic locks are used on the lock. TODO: make this lock-free
 std::atomic_flag atomicLock_;
@@ -71,6 +87,173 @@ static s16 *clampedMixBuffer;
 WaveFileWriter g_wave_writer;
 static bool m_logAudio;
 #endif
+
+// ---- Replace audio ----
+// A user-supplied WAV/MP3 that is looped into the mix. Stored as 44.1kHz stereo s16.
+// <DiscID>.wav/.mp3     in SYSTEM/AUDIO/replace/ : replaces the game's audio completely.
+// <DiscID>_mix.wav/.mp3 in SYSTEM/AUDIO/replace/ : is mixed on top of the game's audio.
+// Whatever ends up in mixBuffer is also what the audio dump (bDumpAudio) records.
+struct ReplaceAudio {
+	std::vector<s16> samples;
+	size_t pos = 0;
+	bool active = false;
+	bool replaceGame = false;
+};
+static ReplaceAudio g_replace;
+static bool g_replaceChecked = false;
+
+// Converts interleaved s16 input of any rate / channel count to stereo 44.1kHz (linear interpolation).
+static void ConvertToStereo44k(const s16 *in, size_t frames, int channels, int hz, std::vector<s16> &out) {
+	out.clear();
+	if (!in || frames == 0 || channels < 1 || hz < 1)
+		return;
+	size_t outFrames = (size_t)((u64)frames * hwSampleRate / hz);
+	if (outFrames == 0)
+		return;
+	out.resize(outFrames * 2);
+	for (size_t i = 0; i < outFrames; i++) {
+		double srcPos = (double)i * hz / hwSampleRate;
+		size_t i0 = (size_t)srcPos;
+		if (i0 >= frames)
+			i0 = frames - 1;
+		size_t i1 = std::min(i0 + 1, frames - 1);
+		float f = (float)(srcPos - (double)i0);
+		for (int c = 0; c < 2; c++) {
+			int ch = channels == 1 ? 0 : c;
+			float a = in[i0 * channels + ch];
+			float b = in[i1 * channels + ch];
+			out[i * 2 + c] = (s16)(a + (b - a) * f);
+		}
+	}
+}
+
+// 16-bit PCM only.
+static bool DecodeWavReplace(const std::string &data, std::vector<s16> &out) {
+	const u8 *p = (const u8 *)data.data();
+	const size_t n = data.size();
+	if (n < 12 || memcmp(p, "RIFF", 4) != 0 || memcmp(p + 8, "WAVE", 4) != 0)
+		return false;
+	int channels = 0, hz = 0, bits = 0, tag = 0;
+	u64 off = 12;
+	while (off + 8 <= n) {
+		u32 sz;
+		memcpy(&sz, p + off + 4, 4);
+		const u8 *body = p + off + 8;
+		const size_t avail = n - (size_t)off - 8;
+		if (memcmp(p + off, "fmt ", 4) == 0 && avail >= 16) {
+			u16 t, ch, b;
+			u32 r;
+			memcpy(&t, body, 2);
+			memcpy(&ch, body + 2, 2);
+			memcpy(&r, body + 4, 4);
+			memcpy(&b, body + 14, 2);
+			tag = t;
+			channels = ch;
+			hz = (int)r;
+			bits = b;
+		} else if (memcmp(p + off, "data", 4) == 0) {
+			if (channels < 1 || hz < 1 || bits != 16 || (tag != 1 && tag != 0xFFFE))
+				return false;
+			size_t bytes = std::min<size_t>(sz, avail);
+			size_t frames = bytes / (2 * (size_t)channels);
+			std::vector<s16> tmp(frames * channels);
+			if (!tmp.empty())
+				memcpy(tmp.data(), body, tmp.size() * sizeof(s16));
+			ConvertToStereo44k(tmp.data(), frames, channels, hz, out);
+			return !out.empty();
+		}
+		off += 8 + (u64)sz + (sz & 1);
+	}
+	return false;
+}
+
+static bool DecodeMp3Replace(const std::string &data, std::vector<s16> &out) {
+#ifdef REPLACE_AUDIO_HAS_MP3
+	mp3dec_t dec;
+	mp3dec_file_info_t info;
+	memset(&info, 0, sizeof(info));
+	mp3dec_load_buf(&dec, (const uint8_t *)data.data(), data.size(), &info, nullptr, nullptr);
+	if (!info.buffer || info.samples == 0 || info.channels < 1) {
+		free(info.buffer);
+		return false;
+	}
+	ConvertToStereo44k((const s16 *)info.buffer, info.samples / info.channels, info.channels, info.hz, out);
+	free(info.buffer);
+	return !out.empty();
+#else
+	ERROR_LOG(Log::sceAudio, "Replace audio: MP3 support not compiled in (ext/minimp3 not found)");
+	return false;
+#endif
+}
+
+void __AudioReplaceStop() {
+	g_replace = ReplaceAudio();
+}
+
+// replaceGame = true silences the game's own audio, false mixes on top of it.
+bool __AudioReplaceLoad(const Path &filename, bool replaceGame) {
+	std::string data;
+	if (!File::ReadBinaryFileToString(filename, &data) || data.empty()) {
+		ERROR_LOG(Log::sceAudio, "Replace audio: could not read %s", filename.c_str());
+		return false;
+	}
+	std::string ext = filename.GetFileExtension();
+	for (char &c : ext)
+		c = (char)tolower((unsigned char)c);
+
+	std::vector<s16> decoded;
+	bool ok = false;
+	if (ext == ".wav") {
+		ok = DecodeWavReplace(data, decoded);
+	} else if (ext == ".mp3") {
+		ok = DecodeMp3Replace(data, decoded);
+	}
+	if (!ok) {
+		ERROR_LOG(Log::sceAudio, "Replace audio: failed to decode %s (need 16-bit PCM WAV or MP3)", filename.c_str());
+		return false;
+	}
+	g_replace.samples = std::move(decoded);
+	g_replace.pos = 0;
+	g_replace.replaceGame = replaceGame;
+	g_replace.active = true;
+	NOTICE_LOG(Log::sceAudio, "Replace audio loaded: %s (%s)", filename.c_str(), replaceGame ? "replace" : "mix");
+	return true;
+}
+
+// Looks for the per-game replace file. Done lazily on the first mix, since the game's ID may not
+// be known yet at __AudioInit time.
+static void LoadReplaceForGame() {
+	__AudioReplaceStop();
+	std::string id = g_paramSFO.GetDiscID();
+	if (id.empty())
+		return;
+	Path dir = GetSysDirectory(DIRECTORY_AUDIO) / "replace";
+	static const char *const exts[] = { ".wav", ".mp3" };
+	for (int mix = 0; mix < 2; mix++) {
+		for (const char *ext : exts) {
+			Path p = dir / (id + (mix ? "_mix" : "") + ext);
+			if (File::Exists(p) && __AudioReplaceLoad(p, mix == 0))
+				return;
+		}
+	}
+}
+
+static void MixReplaceAudio() {
+	const size_t size = g_replace.samples.size();
+	if (size < 2) {
+		return;
+	}
+	if (g_replace.replaceGame) {
+		memset(mixBuffer, 0, hwBlockSize * 2 * sizeof(s32));
+	}
+	for (int s = 0; s < hwBlockSize; s++) {
+		if (g_replace.pos + 1 >= size)
+			g_replace.pos = 0;
+		mixBuffer[s * 2] += g_replace.samples[g_replace.pos];
+		mixBuffer[s * 2 + 1] += g_replace.samples[g_replace.pos + 1];
+		g_replace.pos += 2;
+	}
+}
 
 static void hleAudioUpdate(u64 userdata, int cyclesLate) {
 	// Schedule the next cycle first.  __AudioUpdate() may consume cycles.
@@ -118,6 +301,10 @@ void __AudioInit() {
 	mixBuffer = new s32[hwBlockSize * 2];
 	clampedMixBuffer = new s16[hwBlockSize * 2];
 	memset(mixBuffer, 0, hwBlockSize * 2 * sizeof(s32));
+
+	// Re-check for a replace file for whichever game is running now.
+	__AudioReplaceStop();
+	g_replaceChecked = false;
 
 	System_AudioClear();
 }
@@ -214,6 +401,7 @@ void __AudioShutdown() {
 	delete [] mixBuffer;
 	delete [] clampedMixBuffer;
 
+	__AudioReplaceStop();
 	mixBuffer = 0;
 	for (u32 i = 0; i < PSP_AUDIO_CHANNEL_MAX; i++) {
 		g_audioChans[i].index = i;
@@ -722,6 +910,14 @@ void __AudioUpdate(bool resetRecording) {
 		MeMMIO::AudioMix(mixBuffer, hwBlockSize);
 	}
 	audioMixing = false;
+
+	if (!g_replaceChecked) {
+		g_replaceChecked = true;
+		LoadReplaceForGame();
+	}
+	if (g_replace.active) {
+		MixReplaceAudio();
+	}
 
 	if (g_Config.bEnableSound) {
 		float multiplier = Volume100ToMultiplier(std::clamp(g_Config.iGameVolume, 0, VOLUMEHI_FULL));

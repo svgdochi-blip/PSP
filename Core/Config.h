@@ -207,6 +207,8 @@ public:
 	bool bDumpVideoOutput;
 	bool bDumpAudio;
 	bool bDumpAudioPerChannel;  // Also record each audio source (PSP channel, SRC, ME) to its own WAV.
+	bool bDumpCutscene;  // Copy each cutscene (PSMF stream) the game plays to SYSTEM/VIDEO/dump as a .pmf.
+	bool bReplaceCutscene;  // Play SYSTEM/VIDEO/replace/<DiscID>_<hash>.mp4 instead of the game's own cutscene video.
 	bool bSaveLoadResetsAVdumping;
 	bool bShowSaveLoadIndicator;
 	bool bEnableLogging;

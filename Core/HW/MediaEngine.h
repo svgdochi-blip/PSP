@@ -70,6 +70,13 @@ public:
 	int addStreamData(const u8 *buffer, int addSize);
 	bool seekTo(s64 timestamp, int videoPixelMode);
 
+	// Optional replacement for this stream's video. Frames come from a normal video file (decoded by
+	// a second ffmpeg context) and are scaled into the same buffer the game's own frames use, so the
+	// game still sees its own size/format/timing. Returns false (original video stays) if it can't open.
+	bool openReplacement(const std::string &path);
+	void closeReplacement();
+	bool hasReplacement() const;
+
 	bool setVideoStream(int streamNum, bool force = false);
 	// TODO: Return false if the stream doesn't exist.
 	bool setAudioStream(int streamNum);
@@ -101,6 +108,8 @@ private:
 	bool setVideoDim(int width = 0, int height = 0);
 	void updateSwsFormat(int videoPixelMode);
 	int getNextAudioFrame(u8 **buf, int *headerCode1, int *headerCode2);
+	bool decodeReplacementFrame();
+	void replaceVideoFrame(s64 timeTicks);
 
 	static int MpegReadbuffer(void *opaque, uint8_t *buf, int buf_size);
 
@@ -131,6 +140,16 @@ private:
 	std::vector<AVCodecContext *> m_codecsToClose;
 	AVIOContext *m_pIOContext = nullptr;
 	SwsContext *m_sws_ctx = nullptr;
+
+	// Replacement video (see openReplacement). Not part of savestates.
+	AVFormatContext *m_repFormat = nullptr;
+	AVCodecContext *m_repCodec = nullptr;
+	AVFrame *m_repFrame = nullptr;  // scratch for the decoder
+	AVFrame *m_repCur = nullptr;    // newest decoded frame, kept so the last one can be held at the end
+	SwsContext *m_repSws = nullptr;
+	int m_repStream = -1;
+	s64 m_repCurTime = -1;          // 90 kHz ticks since the start of the replacement
+	bool m_repDraining = false;
 #endif
 
 	int m_sws_fmt = 0;

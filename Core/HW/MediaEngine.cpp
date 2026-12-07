@@ -36,6 +36,12 @@ extern "C" {
 #include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/mathematics.h"
+
+// The replacement video needs the send/receive decode API and AVStream::codecpar.
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 48, 101) && LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(57, 33, 100)
+#define ME_REPLACEMENT_SUPPORTED 1
+#endif
 #include "libswscale/swscale.h"
 
 #if LIBAVFORMAT_VERSION_MAJOR >= 59
@@ -140,7 +146,165 @@ MediaEngine::~MediaEngine() {
 	closeMedia();
 }
 
+bool MediaEngine::hasReplacement() const {
+#ifdef USE_FFMPEG
+	return m_repFormat != nullptr;
+#else
+	return false;
+#endif
+}
+
+void MediaEngine::closeReplacement() {
+#ifdef USE_FFMPEG
+	if (m_repSws) {
+		sws_freeContext(m_repSws);
+		m_repSws = nullptr;
+	}
+	if (m_repFrame)
+		av_frame_free(&m_repFrame);
+	if (m_repCur)
+		av_frame_free(&m_repCur);
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 48, 101)
+	if (m_repCodec)
+		avcodec_free_context(&m_repCodec);
+#endif
+	m_repCodec = nullptr;
+	if (m_repFormat)
+		avformat_close_input(&m_repFormat);
+	m_repFormat = nullptr;
+	m_repStream = -1;
+	m_repCurTime = -1;
+	m_repDraining = false;
+#endif
+}
+
+bool MediaEngine::openReplacement(const std::string &path) {
+#ifdef ME_REPLACEMENT_SUPPORTED
+	closeReplacement();
+
+	if (avformat_open_input(&m_repFormat, path.c_str(), nullptr, nullptr) != 0) {
+		m_repFormat = nullptr;
+		WARN_LOG(Log::ME, "Replacement video: could not open %s", path.c_str());
+		return false;
+	}
+	if (avformat_find_stream_info(m_repFormat, nullptr) < 0) {
+		WARN_LOG(Log::ME, "Replacement video: no stream info in %s", path.c_str());
+		closeReplacement();
+		return false;
+	}
+	for (unsigned int i = 0; i < m_repFormat->nb_streams; i++) {
+		if (m_repFormat->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+			m_repStream = (int)i;
+			break;
+		}
+	}
+	if (m_repStream < 0) {
+		WARN_LOG(Log::ME, "Replacement video: no video stream in %s", path.c_str());
+		closeReplacement();
+		return false;
+	}
+
+	AVCodecParameters *par = m_repFormat->streams[m_repStream]->codecpar;
+	const AVCodec *codec = avcodec_find_decoder(par->codec_id);
+	if (!codec) {
+		WARN_LOG(Log::ME, "Replacement video: no decoder for the video in %s (ffmpeg build is limited)", path.c_str());
+		closeReplacement();
+		return false;
+	}
+	m_repCodec = avcodec_alloc_context3(codec);
+	if (!m_repCodec || avcodec_parameters_to_context(m_repCodec, par) < 0 || avcodec_open2(m_repCodec, codec, nullptr) < 0) {
+		WARN_LOG(Log::ME, "Replacement video: could not open the decoder for %s", path.c_str());
+		closeReplacement();
+		return false;
+	}
+	m_repFrame = av_frame_alloc();
+	m_repCur = av_frame_alloc();
+	if (!m_repFrame || !m_repCur) {
+		closeReplacement();
+		return false;
+	}
+	INFO_LOG(Log::ME, "Replacement video opened: %s (%dx%d)", path.c_str(), par->width, par->height);
+	return true;
+#else
+	return false;
+#endif
+}
+
+// Decodes the next frame of the replacement into m_repCur. False at the end of the file (m_repCur stays valid).
+bool MediaEngine::decodeReplacementFrame() {
+#ifdef ME_REPLACEMENT_SUPPORTED
+	if (!m_repFormat || !m_repCodec || !m_repFrame || !m_repCur)
+		return false;
+
+	for (;;) {
+		const int result = avcodec_receive_frame(m_repCodec, m_repFrame);
+		if (result == 0) {
+			AVStream *stream = m_repFormat->streams[m_repStream];
+			int64_t pts = m_repFrame->best_effort_timestamp;
+			s64 ticks;
+			if (pts == AV_NOPTS_VALUE) {
+				ticks = m_repCurTime < 0 ? 0 : m_repCurTime + 3003;
+			} else {
+				if (stream->start_time != AV_NOPTS_VALUE)
+					pts -= stream->start_time;
+				ticks = av_rescale_q(pts, stream->time_base, AVRational{ 1, 90000 });
+			}
+			av_frame_unref(m_repCur);
+			av_frame_move_ref(m_repCur, m_repFrame);
+			m_repCurTime = ticks;
+			return true;
+		}
+		if (result != AVERROR(EAGAIN) || m_repDraining)
+			return false;
+
+		AVPacket *pkt = av_packet_alloc();
+		if (!pkt)
+			return false;
+		if (av_read_frame(m_repFormat, pkt) < 0) {
+			// End of file: flush out any frames the decoder is still holding.
+			av_packet_free(&pkt);
+			avcodec_send_packet(m_repCodec, nullptr);
+			m_repDraining = true;
+			continue;
+		}
+		if (pkt->stream_index == m_repStream)
+			avcodec_send_packet(m_repCodec, pkt);
+		av_packet_unref(pkt);
+		av_packet_free(&pkt);
+	}
+#else
+	return false;
+#endif
+}
+
+// Overwrites the frame stepVideo just decoded (in m_pFrameRGB) with the replacement frame for the same time.
+void MediaEngine::replaceVideoFrame(s64 timeTicks) {
+#ifdef ME_REPLACEMENT_SUPPORTED
+	if (!m_repFormat || !m_pFrameRGB || m_desWidth <= 0 || m_desHeight <= 0)
+		return;
+
+	if (m_repCurTime < 0) {
+		if (!decodeReplacementFrame())
+			return;
+	}
+	// Catch up to the original's time, with half a frame (at 29.97 fps) of slack. Past the end, the last frame is held.
+	while (m_repCurTime < timeTicks - 1501) {
+		if (!decodeReplacementFrame())
+			break;
+	}
+	if (m_repCur->width <= 0 || m_repCur->height <= 0 || !m_repCur->data[0])
+		return;
+
+	m_repSws = sws_getCachedContext(m_repSws, m_repCur->width, m_repCur->height, (AVPixelFormat)m_repCur->format,
+		m_desWidth, m_desHeight, (AVPixelFormat)m_sws_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+	if (!m_repSws)
+		return;
+	sws_scale(m_repSws, m_repCur->data, m_repCur->linesize, 0, m_repCur->height, m_pFrameRGB->data, m_pFrameRGB->linesize);
+#endif
+}
+
 void MediaEngine::closeMedia() {
+	closeReplacement();
 	closeContext();
 	delete m_pdata;
 	delete m_demux;
@@ -765,6 +929,10 @@ bool MediaEngine::stepVideo(int videoPixelMode, bool skipFrame) {
 				} else {
 					m_videopts += ptsDuration;
 					m_lastPts = m_videopts;
+				}
+				if (m_pFrameRGB && !skipFrame && hasReplacement()) {
+					// Same time as the original frame (bestPts is its start, m_videopts its end).
+					replaceVideoFrame(bestPts != AV_NOPTS_VALUE ? bestPts - m_firstTimeStamp : m_videopts - 3003);
 				}
 				bGetFrame = true;
 			}

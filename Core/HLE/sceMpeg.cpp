@@ -37,6 +37,11 @@
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
 #include "Core/System.h"
+#include "Common/File/FileUtil.h"
+#include "Common/File/Path.h"
+#include "Common/StringUtils.h"
+#include "Core/Config.h"
+#include "Core/ELF/ParamSFO.h"
 
 // MPEG AVC elementary stream.
 static const int MPEG_AVC_ES_SIZE = 2048;          // MPEG packet size.
@@ -173,10 +178,137 @@ static u32 sceMpegAvcResourceAddr = 0;
 static u32 sceMpegAvcResourceDataAddr = 0;
 static int sceMpegAvcResourceFlags = 0;
 
+// Cutscene dump / replace.
+// A cutscene is named <DiscID>_<hash>, the hash being over the 2048 byte PSMF header, so every video
+// of a game has a stable name. Dumps are the stream exactly as the game feeds it (header + PES data),
+// written as .pmf into SYSTEM/VIDEO/dump. Replacements are looked up in SYSTEM/VIDEO/replace.
+struct CutsceneDump {
+	FILE *file = nullptr;
+	Path tmp;
+	Path dest;
+	u64 written = 0;   // data bytes after the header
+	u64 expected = 0;  // stream size from the header
+	bool failed = false;
+};
+static std::map<const MpegContext *, CutsceneDump> g_cutsceneDumps;
+
+static bool CutsceneIsIdentifiable(const MpegContext *ctx) {
+	// The default header is what a context has before the game gave us a real one, so it can't name a video.
+	return ctx->mpegMagic == PSMF_MAGIC && ctx->mpegStreamSize > 0 && memcmp(ctx->mpegheader, defaultMpegheader, 2048) != 0;
+}
+
+static std::string CutsceneName(const MpegContext *ctx) {
+	u32 hash = 2166136261u;  // FNV-1a
+	for (int i = 0; i < 2048; i++) {
+		hash ^= ctx->mpegheader[i];
+		hash *= 16777619u;
+	}
+	return StringFromFormat("%s_%08x", g_paramSFO.GetDiscID().c_str(), hash);
+}
+
+static void CutsceneDumpClose(const MpegContext *ctx) {
+	auto it = g_cutsceneDumps.find(ctx);
+	if (it == g_cutsceneDumps.end())
+		return;
+	CutsceneDump &dump = it->second;
+	if (dump.file)
+		fclose(dump.file);
+	if (!dump.failed && dump.written >= dump.expected) {
+		if (File::Rename(dump.tmp, dump.dest)) {
+			INFO_LOG(Log::Mpeg, "Cutscene dumped: %s", dump.dest.ToVisualString().c_str());
+		} else {
+			WARN_LOG(Log::Mpeg, "Cutscene dump could not be renamed to %s", dump.dest.ToVisualString().c_str());
+			File::Delete(dump.tmp);
+		}
+	} else {
+		// Skipped or cut short, so it would be a broken video. Keep nothing; the next full play dumps it.
+		INFO_LOG(Log::Mpeg, "Cutscene dump incomplete (%lld of %lld bytes), discarded", (long long)dump.written, (long long)dump.expected);
+		File::Delete(dump.tmp);
+	}
+	g_cutsceneDumps.erase(it);
+}
+
+static void CutsceneDumpBegin(const MpegContext *ctx) {
+	CutsceneDumpClose(ctx);
+	if (!g_Config.bDumpCutscene || !CutsceneIsIdentifiable(ctx))
+		return;
+
+	const Path dir = GetSysDirectory(DIRECTORY_VIDEO) / "dump";
+	const std::string name = CutsceneName(ctx);
+	const Path dest = dir / (name + ".pmf");
+	if (!File::Exists(dir))
+		File::CreateFullPath(dir);
+	if (File::Exists(dest))
+		return;  // Already have it.
+
+	const Path tmp = dir / (name + ".pmf.part");
+	FILE *f = File::OpenCFile(tmp, "wb");
+	if (!f) {
+		WARN_LOG(Log::Mpeg, "Cutscene dump: could not create %s", tmp.ToVisualString().c_str());
+		return;
+	}
+	if (fwrite(ctx->mpegheader, 1, 2048, f) != 2048) {
+		fclose(f);
+		File::Delete(tmp);
+		return;
+	}
+	CutsceneDump &dump = g_cutsceneDumps[ctx];
+	dump.file = f;
+	dump.tmp = tmp;
+	dump.dest = dest;
+	dump.written = 0;
+	dump.expected = ctx->mpegStreamSize;
+	INFO_LOG(Log::Mpeg, "Dumping cutscene to %s", dest.ToVisualString().c_str());
+}
+
+static void CutsceneDumpWrite(const MpegContext *ctx, const u8 *data, u32 size) {
+	auto it = g_cutsceneDumps.find(ctx);
+	if (it == g_cutsceneDumps.end() || !data || it->second.failed)
+		return;
+	CutsceneDump &dump = it->second;
+	// The last put can run past the end of the stream; only keep what belongs to it.
+	const u64 remaining = dump.expected > dump.written ? dump.expected - dump.written : 0;
+	const u32 count = (u32)std::min<u64>(size, remaining);
+	if (count == 0)
+		return;
+	if (fwrite(data, 1, count, dump.file) != count) {
+		dump.failed = true;
+		return;
+	}
+	dump.written += count;
+}
+
+static void CutsceneReplaceBegin(MpegContext *ctx) {
+	if (!ctx->mediaengine)
+		return;
+	ctx->mediaengine->closeReplacement();
+	if (!g_Config.bReplaceCutscene || !CutsceneIsIdentifiable(ctx))
+		return;
+
+	const Path dir = GetSysDirectory(DIRECTORY_VIDEO) / "replace";
+	// Per cutscene first, then one video for the whole game.
+	const std::string names[2] = { CutsceneName(ctx), g_paramSFO.GetDiscID() };
+	static const char *const exts[] = { "mp4", "mkv", "avi", "mpg", "webm" };
+	for (const std::string &name : names) {
+		for (const char *ext : exts) {
+			const Path file = dir / (name + "." + ext);
+			if (!File::Exists(file))
+				continue;
+			if (ctx->mediaengine->openReplacement(file.ToString())) {
+				INFO_LOG(Log::Mpeg, "Replacing cutscene with %s", file.ToVisualString().c_str());
+			} else {
+				WARN_LOG(Log::Mpeg, "Could not use replacement %s, playing the original", file.ToVisualString().c_str());
+			}
+			return;
+		}
+	}
+}
+
 MpegContext::MpegContext() {
 	memcpy(mpegheader, defaultMpegheader, 2048);
 }
 MpegContext::~MpegContext() {
+	CutsceneDumpClose(this);
 	delete mediaengine;
 }
 void MpegContext::DoState(PointerWrap &p) {
@@ -1530,10 +1662,14 @@ void PostPutAction::run(MipsCall &call) {
 		// init mediaEngine
 		AnalyzeMpeg(ctx->mpegheader, 2048, ctx);
 		ctx->mediaengine->loadStream(ctx->mpegheader, 2048, RingbufferStreamSize(ringbuffer));
+		// A new stream starts here: set up the dump and the replacement for it.
+		CutsceneDumpBegin(ctx);
+		CutsceneReplaceBegin(ctx);
 	}
 	if (packetsAddedThisRound > 0) {
 		uint32_t dataSize = Memory::ClampValidSizeAt(ringbuffer->data + writeOffset * 2048, (u32)packetsAddedThisRound * 2048);
 		const u8 *data = dataSize ? Memory::GetPointerUnchecked(ringbuffer->data + writeOffset * 2048) : nullptr;
+		CutsceneDumpWrite(ctx, data, dataSize);
 		int actuallyAdded = ctx->mediaengine == NULL ? 8 : ctx->mediaengine->addStreamData(data, dataSize) / 2048;
 		if (actuallyAdded != packetsAddedThisRound) {
 			WARN_LOG(Log::Mpeg, "sceMpegRingbufferPut(): unable to enqueue all added packets, going to overwrite some frames (%d != %d)", actuallyAdded, packetsAddedThisRound);

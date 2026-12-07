@@ -408,6 +408,10 @@ static constexpr ConfigSetting generalSettings[] = {
 		.Label(I18NCat::SYSTEM, "Record Audio"),
 	ConfigSetting("DumpAudioPerChannel", SETTING(g_Config, bDumpAudioPerChannel), false, CfgFlag::DEFAULT)
 		.Label(I18NCat::SYSTEM, "Record Audio per channel"),
+	ConfigSetting("DumpCutscene", SETTING(g_Config, bDumpCutscene), false, CfgFlag::DEFAULT)
+		.Label(I18NCat::SYSTEM, "Dump cutscenes (PMF)"),
+	ConfigSetting("ReplaceCutscene", SETTING(g_Config, bReplaceCutscene), false, CfgFlag::DEFAULT)
+		.Label(I18NCat::SYSTEM, "Replace cutscenes"),
 	ConfigSetting("ShowSaveLoadIndicator", SETTING(g_Config, bShowSaveLoadIndicator), false, CfgFlag::DEFAULT)
 		.Label(I18NCat::DEVELOPER, "Show indicator when saving/loading"),
 	ConfigSetting("SaveLoadResetsAVdumping", SETTING(g_Config, bSaveLoadResetsAVdumping), false, CfgFlag::DEFAULT)

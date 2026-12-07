@@ -230,8 +230,12 @@ static void CutsceneDumpClose(const MpegContext *ctx) {
 
 static void CutsceneDumpBegin(const MpegContext *ctx) {
 	CutsceneDumpClose(ctx);
-	if (!g_Config.bDumpCutscene || !CutsceneIsIdentifiable(ctx))
+	if (!g_Config.bDumpCutscene)
 		return;
+	if (!CutsceneIsIdentifiable(ctx)) {
+		WARN_LOG(Log::Mpeg, "Cutscene dump skipped: no valid PSMF header known (magic=%08x, streamSize=%u)", ctx->mpegMagic, (u32)ctx->mpegStreamSize);
+		return;
+	}
 
 	const Path dir = GetSysDirectory(DIRECTORY_VIDEO) / "dump";
 	const std::string name = CutsceneName(ctx);
@@ -1658,17 +1662,30 @@ void PostPutAction::run(MipsCall &call) {
 		}
 	}
 
+	// The data actually written to the ringbuffer this round.
+	uint32_t dataSize = 0;
+	const u8 *data = nullptr;
+	if (packetsAddedThisRound > 0) {
+		dataSize = Memory::ClampValidSizeAt(ringbuffer->data + writeOffset * 2048, (u32)packetsAddedThisRound * 2048);
+		data = dataSize ? Memory::GetPointerUnchecked(ringbuffer->data + writeOffset * 2048) : nullptr;
+	}
+
 	if (ringbuffer->packetsRead == 0 && ctx->mediaengine && packetsAddedThisRound > 0) {
 		// init mediaEngine
-		AnalyzeMpeg(ctx->mpegheader, 2048, ctx);
+		// If the first packet really starts with a PSMF header, analyze that instead of the cached one,
+		// which is only filled in if the game called sceMpegQueryStreamOffset beforehand.
+		// AnalyzeMpeg overwrites ctx fields before validating, so never hand it non-PSMF data.
+		if (data && dataSize >= 2048 && *(const u32_le *)data == PSMF_MAGIC) {
+			AnalyzeMpeg(data, dataSize, ctx);
+		} else {
+			AnalyzeMpeg(ctx->mpegheader, 2048, ctx);
+		}
 		ctx->mediaengine->loadStream(ctx->mpegheader, 2048, RingbufferStreamSize(ringbuffer));
 		// A new stream starts here: set up the dump and the replacement for it.
 		CutsceneDumpBegin(ctx);
 		CutsceneReplaceBegin(ctx);
 	}
 	if (packetsAddedThisRound > 0) {
-		uint32_t dataSize = Memory::ClampValidSizeAt(ringbuffer->data + writeOffset * 2048, (u32)packetsAddedThisRound * 2048);
-		const u8 *data = dataSize ? Memory::GetPointerUnchecked(ringbuffer->data + writeOffset * 2048) : nullptr;
 		CutsceneDumpWrite(ctx, data, dataSize);
 		int actuallyAdded = ctx->mediaengine == NULL ? 8 : ctx->mediaengine->addStreamData(data, dataSize) / 2048;
 		if (actuallyAdded != packetsAddedThisRound) {

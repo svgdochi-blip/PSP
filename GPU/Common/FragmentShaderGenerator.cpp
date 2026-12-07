@@ -610,6 +610,12 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
 // Arah cahaya & normal = world space. Posisi lampu titik = view space (v_2 model tidak valid).
 // Efek khusus per flag (mis. flag 1) TIDAK ada di sini: taruh sendiri di main() sebelum baris x.
 
+// -- saklar otomatis (efek x di main()) --
+// 0 = MATI (tidak ada biaya; panggil manual di fs_*.glsl: v.rgb *= xLight(xNormal(), v_3.xyz);)
+// 1 = otomatis untuk semua draw 3D (flag != 0)
+// 2 = otomatis hanya untuk MODEL (flag == 1)
+#define X_AUTO 0
+
 // -- umum --
 #define X_AMOUNT       0.85                // kekuatan x: 0 = mati, 1 = penuh
 #define X_AMOUNT_FLAG1 X_AMOUNT            // override kekuatan untuk flag 1 (draw ber-normal)
@@ -1220,7 +1226,11 @@ highp vec3 xLight(highp vec3 Nw, highp vec3 Pw) {
 
 		// x: lighting bersama model & dunia, sebelum fog. flag 0 (through/UI/partikel) dilewati.
 		if (ShaderLanguageIsOpenGL(compat.shaderLanguage) && compat.glslES30) {
+			p.C("#if X_AUTO == 1\n");
 			p.C("  if (flag != 0) v.rgb = clamp(v.rgb * xLight(xNormal(), v_3.xyz), 0.0, 1.0);\n");
+			p.C("#elif X_AUTO == 2\n");
+			p.C("  if (flag == 1) v.rgb = clamp(v.rgb * xLight(xNormal(), v_3.xyz), 0.0, 1.0);\n");
+			p.C("#endif\n");
 		}
 
 		if (enableFog) {

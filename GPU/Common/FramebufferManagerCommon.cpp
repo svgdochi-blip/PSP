@@ -4394,6 +4394,13 @@ void FramebufferManagerCommon::ApplyDepthEffect(VirtualFramebuffer *vfb) {
 		DofShowErrorOnce("DOF: dilewati (stereo/vfb tidak valid)");
 		return;
 	}
+	// The depth shader only works with buffered rendering. In non-buffered mode the game is
+	// rendered flipped (GPU_USE_NONBUFFERED_FLIP), so skip the effect entirely.
+	if (gstate_c.Use(GPU_USE_NONBUFFERED_FLIP)) {
+		DofShowErrorOnce("DOF: dilewati (hanya bisa dengan Buffered Rendering aktif)");
+		return;
+	}
+
 	// Sampling a multisampled depth buffer isn't supported here, and neither is a vfb without depth.
 	if (vfb->fbo->MultiSampleLevel() > 0 || !vfb->fbo->HasDepthStencil()) {
 		DofShowErrorOnce("DOF: dilewati (MSAA / tanpa depth)");

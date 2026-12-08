@@ -800,6 +800,10 @@ void PresentationCommon::RunDepthShader(Draw::Framebuffer *src, Draw::Framebuffe
 	if (!depthPipeline_ || !depthShaderInfo_ || !src || !dst)
 		return;
 
+	// Safety net: the depth shader is only valid with buffered rendering (see ApplyDepthEffect).
+	if (gstate_c.Use(GPU_USE_NONBUFFERED_FLIP))
+		return;
+
 	draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
 
 	int w, h;

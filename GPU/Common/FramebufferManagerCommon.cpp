@@ -1870,7 +1870,10 @@ void FramebufferManagerCommon::CopyDisplayToOutput(const DisplayLayoutConfig &co
 	if (useBufferedRendering_) {
 		presentation_->CopyToOutput(config);
 	} else {
-		presentation_->NotifyPresent();
+		// Non-buffered: the game is already in the backbuffer. Let presentation fill the area around it
+		// with the custom background (nothing is bound as a source, so only the letterbox area is touched).
+		presentation_->SourceBlank();
+		presentation_->CopyToOutput(config);
 	}
 }
 

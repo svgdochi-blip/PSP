@@ -1183,15 +1183,20 @@ bool PresentationCommon::DrawLetterboxBackground(const DisplayLayoutConfig &conf
 	if (IsVREnabled() || UseCardboard(config) || output.pixelWidth <= 0 || output.pixelHeight <= 0)
 		return false;
 
-	// Non-buffered rendering draws the game straight to the backbuffer, so the letterbox area must stay as is.
-	if (gstate_c.Use(GPU_USE_NONBUFFERED_FLIP))
-		return false;
+	// Non-buffered rendering: the game is already in the backbuffer and nothing is bound as a source,
+	// so the background may only be drawn around the game rect (same rect as ConvertViewportAndScissor).
+	const bool aroundGame = !srcFramebuffer_ && !srcTexture_ && gstate_c.Use(GPU_USE_NONBUFFERED_FLIP);
+	FRect gameRc = rc_;
+	if (aroundGame) {
+		const FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, (float)PSP_CoreParameter().pixelWidth, (float)PSP_CoreParameter().pixelHeight);
+		CalculateDisplayOutputRect(config, &gameRc, 480.0f, 272.0f, frame, ROTATION_LOCKED_HORIZONTAL);
+	}
 
 	// Nothing to fill if the game already covers the entire output.
 	if (!(outputFlags_ & OutputFlags::PILLARBOX) &&
-		rc_.x <= 0.5f && rc_.y <= 0.5f &&
-		rc_.x + rc_.w >= (float)output.pixelWidth - 0.5f &&
-		rc_.y + rc_.h >= (float)output.pixelHeight - 0.5f) {
+		gameRc.x <= 0.5f && gameRc.y <= 0.5f &&
+		gameRc.x + gameRc.w >= (float)output.pixelWidth - 0.5f &&
+		gameRc.y + gameRc.h >= (float)output.pixelHeight - 0.5f) {
 		return false;
 	}
 
@@ -1243,8 +1248,30 @@ bool PresentationCommon::DrawLetterboxBackground(const DisplayLayoutConfig &conf
 
 	Draw::Viewport viewport{ 0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight, 0.0f, 1.0f };
 	draw_->SetViewport(viewport);
-	draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
-	draw_->Draw(4, 0);
+	if (!aroundGame) {
+		draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
+		draw_->Draw(4, 0);
+		return true;
+	}
+
+	// Four strips around the game rect; the game itself is left untouched.
+	const int W = output.pixelWidth;
+	const int H = output.pixelHeight;
+	const int left = (int)floorf(gameRc.x);
+	const int right = (int)ceilf(gameRc.x + gameRc.w);
+	const int top = (int)floorf(gameRc.y);
+	const int bottom = (int)ceilf(gameRc.y + gameRc.h);
+	auto strip = [&](int x, int y, int w, int h) {
+		if (w > 0 && h > 0) {
+			draw_->SetScissorRect(x, y, w, h);
+			draw_->Draw(4, 0);
+		}
+	};
+	strip(0, 0, left, H);
+	strip(right, 0, W - right, H);
+	strip(0, 0, W, top);
+	strip(0, bottom, W, H - bottom);
+	draw_->SetScissorRect(0, 0, W, H);
 	return true;
 }
 
@@ -1357,6 +1384,12 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 	if (!(outputFlags_ & OutputFlags::NATIVE_SIZE)) {
 		const FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, output);
 		drawOverlay = GetOverlayLayout(config, frame.x, frame.y, frame.w, frame.h, &overlay) && PrepareOverlayTexture(overlay);
+	}
+
+	// Non-buffered: the game is already in the backbuffer and nothing is bound here, so a Background-layer
+	// overlay would cover it. Keep the old behavior (no overlay in that path); only the letterbox background is drawn.
+	if (!srcFramebuffer_ && !srcTexture_ && gstate_c.Use(GPU_USE_NONBUFFERED_FLIP)) {
+		drawOverlay = false;
 	}
 
 	// Fill the area around the game with the custom background, unless a Background overlay does that already.

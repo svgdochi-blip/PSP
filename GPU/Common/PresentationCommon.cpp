@@ -1183,6 +1183,10 @@ bool PresentationCommon::DrawLetterboxBackground(const DisplayLayoutConfig &conf
 	if (IsVREnabled() || UseCardboard(config) || output.pixelWidth <= 0 || output.pixelHeight <= 0)
 		return false;
 
+	// Non-buffered rendering draws the game straight to the backbuffer, so the letterbox area must stay as is.
+	if (gstate_c.Use(GPU_USE_NONBUFFERED_FLIP))
+		return false;
+
 	// Nothing to fill if the game already covers the entire output.
 	if (!(outputFlags_ & OutputFlags::PILLARBOX) &&
 		rc_.x <= 0.5f && rc_.y <= 0.5f &&

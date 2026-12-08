@@ -90,7 +90,21 @@ static int VsGlslIndex(uint64_t hash, const Path &dir) {
 	return idx;
 }
 
-static void VsGlslReplace(const void *idData, size_t idSize, char *buffer) {
+// Mengisi penanda PSP_YFLIP dengan nilai sesuai mode saat ini. Dump tetap berisi penandanya, jadi
+// file yang sama berlaku di mode buffered (1.0) maupun non-buffered (-1.0). Hasilnya selalu lebih pendek.
+static void VsGlslResolveFlip(char *buffer, bool flipY) {
+	std::string s(buffer);
+	const std::string token = "PSP_YFLIP";
+	const std::string value = flipY ? "-1.0" : "1.0";
+	size_t pos = 0;
+	while ((pos = s.find(token, pos)) != std::string::npos) {
+		s.replace(pos, token.size(), value);
+		pos += value.size();
+	}
+	memcpy(buffer, s.c_str(), s.size() + 1);
+}
+
+static void VsGlslReplace(const void *idData, size_t idSize, char *buffer, bool flipY) {
 	// FNV-1a 64-bit atas seluruh byte ID shader.
 	uint64_t hash = 1469598103934665603ULL;
 	const uint8_t *bytes = (const uint8_t *)idData;
@@ -122,6 +136,7 @@ static void VsGlslReplace(const void *idData, size_t idSize, char *buffer) {
 				buffer[size] = '\0';
 			}
 		}
+		VsGlslResolveFlip(buffer, flipY);
 		return;
 	}
 
@@ -130,6 +145,7 @@ static void VsGlslReplace(const void *idData, size_t idSize, char *buffer) {
 	if (out.is_open()) {
 		out.write(buffer, (std::streamsize)strlen(buffer));
 	}
+	VsGlslResolveFlip(buffer, flipY);
 }
 #endif
 
@@ -1209,6 +1225,12 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	if (gstate_c.Use(GPU_USE_NONBUFFERED_FLIP)) {
 		flipY = !flipY;
 	}
+#ifdef __VERTEXT_GLSL_FILE__
+	if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
+		// Penanda, bukan nilai tetap: diisi saat dimuat (lihat VsGlslResolveFlip), supaya dump sama untuk kedua mode.
+		WRITE(p, "  outPos.y *= PSP_YFLIP;  // nilai flip diisi otomatis saat dimuat: -1.0 non-buffered, 1.0 buffered\n");
+	} else
+#endif
 	if (flipY) {
 		WRITE(p, "  outPos.y *= -1.0;\n");
 	}
@@ -1262,7 +1284,7 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	WRITE(p, "}\n");
 #ifdef __VERTEXT_GLSL_FILE__
 	if (ShaderLanguageIsOpenGL(compat.shaderLanguage)) {
-		VsGlslReplace(&id, sizeof(id), buffer);
+		VsGlslReplace(&id, sizeof(id), buffer, flipY);
 	}
 #endif
 	return true;

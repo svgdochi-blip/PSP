@@ -77,13 +77,15 @@ void GPUCommon::BeginHostFrame(const DisplayLayoutConfig &config) {
 	UpdateCmdInfo();
 
 	UpdateMSAALevel(draw_);
-	CheckConfigChanged(config);
-	CheckDisplayResized();
 	// Skip Buffer Effects only takes effect on a render resize, and not everything that changes it posts one
-	// (turning on Auto FrameSkip clears it).
+	// (turning on Auto FrameSkip clears it). The use flags (GPU_USE_NONBUFFERED_FLIP) depend on it too,
+	// so ask for them to be recomputed before CheckConfigChanged runs.
 	if (framebufferManager_ && framebufferManager_->UseBufferedRendering() == g_Config.bSkipBufferEffects) {
 		renderResized_ = true;
+		configChanged_ = true;
 	}
+	CheckConfigChanged(config);
+	CheckDisplayResized();
 	CheckRenderResized(config);
 
 	// After the resizes, which ask for the post shaders to be rebuilt at the new size.
